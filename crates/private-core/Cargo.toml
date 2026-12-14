@@ -1,0 +1,37 @@
+[package]
+name = "private-core"
+version = "0.1.0"
+edition = "2021"
+description = "Core for Private: encrypted cloud drive backed by a private Telegram channel"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["telegram"]
+# Telegram layer (grammers). Disable for pure crypto/manifest/index builds
+# (e.g. unit tests on machines without network access to crates.io).
+telegram = ["dep:grammers-client", "dep:tokio"]
+
+[dependencies]
+aes-gcm = "0.10"
+argon2 = "0.5"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+
+# Pinned to 0.7: the last release line with the documented
+# `Client::connect(Config { session, api_id, api_hash, params })` API
+# (docs.rs/grammers-client/0.7.0). Newer lines (0.11/0.12) restructured
+# around SenderPool/SqliteSession; migrating is a deliberate, separate step.
+grammers-client = { version = "=0.7.0", optional = true }
+tokio = { version = "1", features = ["rt", "macros", "fs", "time"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+serde = "1" # untuk assert Serialize di tests/facade_contract.rs

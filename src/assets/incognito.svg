@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" role="img" aria-label="Private">
+  <!-- Master vektor logo Private: incognito putih penuh, latar transparan.
+       Semua PNG ikon/splash dirender dari geometri yang sama. -->
+  <defs>
+    <mask id="pita">
+      <rect width="1000" height="1000" fill="#ffffff"/>
+      <path fill="#000000" d="M320 404 C420 392 580 392 680 404
+            C681 414 682 424 683 434 C580 422 420 422 317 434
+            C318 424 319 414 320 404 Z"/>
+    </mask>
+  </defs>
+  <g fill="#ffffff" mask="url(#pita)">
+    <!-- Mahkota topi -->
+    <path d="M314 484 C328 420 342 330 370 278 C392 242 444 254 500 260
+             C556 254 608 242 630 278 C658 330 672 420 686 484 Z"/>
+    <!-- Brim -->
+    <path d="M168 488 C300 460 700 460 832 488 C850 498 848 520 830 534
+             C700 566 300 566 170 534 C152 520 150 498 168 488 Z"/>
+    <!-- Gagang kacamata -->
+    <path d="M272 640 L190 580 M728 640 L810 580" stroke="#ffffff"
+          stroke-width="34" stroke-linecap="round" fill="none"/>
+    <!-- Lensa: sudut atas tegas, sudut bawah membulat -->
+    <path d="M270 600 H440 a20 20 0 0 1 20 20 V672 a60 60 0 0 1 -60 60 H310
+             a60 60 0 0 1 -60 -60 V620 a20 20 0 0 1 20 -20 Z"/>
+    <path d="M560 600 H730 a20 20 0 0 1 20 20 V672 a60 60 0 0 1 -60 60 H600
+             a60 60 0 0 1 -60 -60 V620 a20 20 0 0 1 20 -20 Z"/>
+    <!-- Jembatan kacamata -->
+    <rect x="452" y="622" width="96" height="34" rx="17"/>
+  </g>
+</svg>

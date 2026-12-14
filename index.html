@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Private</title>
+    <script>
+      // Tema sebelum layar pertama: pilihan tersimpan, kalau tidak ada ikut HP.
+      try {
+        var t = localStorage.getItem('private-theme');
+        var dark = t === 'dark' || (t !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+        document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+      } catch (e) {}
+    </script>
+    <style>
+      /* Splash awal selagi aplikasi dimuat: incognito transparan besar
+         di latar biru aplikasi + nama Private. Digantikan React saat
+         layar pertama tampil. */
+      html, body { margin: 0; background: #364fc7; }
+      .splash {
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        background: #364fc7;
+        color: #fff;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      .splash img {
+        width: min(62vw, 280px);
+        height: auto;
+        filter: brightness(1.35);
+      }
+      .splash strong { font-size: 40px; font-weight: 700; letter-spacing: .2px; }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="splash" role="status" aria-label="Private sedang dimuat">
+        <img src="/incognito.png" alt="" />
+        <strong>Private</strong>
+      </div>
+    </div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

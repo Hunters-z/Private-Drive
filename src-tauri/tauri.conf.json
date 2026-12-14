@@ -1,0 +1,44 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
+    },
+    "windows": [
+      {
+        "height": 760,
+        "label": "main",
+        "minHeight": 560,
+        "minWidth": 360,
+        "resizable": true,
+        "title": "Private",
+        "width": 1100
+      }
+    ]
+  },
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:5173",
+    "frontendDist": "../dist"
+  },
+  "bundle": {
+    "active": true,
+    "android": {
+      "minSdkVersion": 24
+    },
+    "category": "Utility",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "longDescription": "Private — drive pribadi terenkripsi. File dienkripsi di perangkat sebelum diunggah.",
+    "shortDescription": "Private encrypted cloud drive",
+    "targets": "all"
+  },
+  "identifier": "id.privdrive.app",
+  "productName": "Private",
+  "version": "0.1.0"
+}
