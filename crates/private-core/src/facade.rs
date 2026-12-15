@@ -32,16 +32,19 @@
 //! hanya di memori akun aktif). Menghapus akun hanya menghapus data
 //! lokal akun itu, channel di Telegram tidak disentuh.
 //!
-//! Belum ada: ganti passphrase vault yang sudah ada,
+//! Reset brankas (`reset_vault`, konfirmasi ketik `RESET`) membuat
+//! header + manifest baru dan menghapus yang lama; berkas lama tidak
+//! bisa dibuka lagi. Belum ada: ganti passphrase vault yang sudah ada,
 //! rename/move/search dari shell (core vault mendukung rename/move,
 //! belum diekspos). Reset total = hapus data aplikasi.
 
-use crate::drive::Vault;
+use crate::drive::{Progress, Vault};
 use crate::error::{Error, Result};
 use crate::manifest::{Entry, EntryKind};
-use crate::telegram::{SignInOutcome, TelegramDrive};
+use crate::telegram::{ProfileInfo, SignInOutcome, TelegramDrive};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Judul channel broadcast privat yang dipakai sebagai vault.
 pub const VAULT_CHANNEL_TITLE: &str = "Private";
@@ -52,6 +55,34 @@ const INDEX_FILE: &str = "index.sqlite3";
 const WORK_DIR: &str = "work";
 const ACCOUNTS_FILE: &str = "accounts.json";
 const ACCOUNTS_DIR: &str = "accounts";
+const CHANNEL_FILE: &str = "channel.json";
+const VAULT_HINT_FILE: &str = "vault-hint.json";
+const PREVIEW_DIR: &str = "preview";
+const THUMB_DIR: &str = "thumbs";
+/// Profil tampilan khusus Private per akun (nama/bio/foto lokal).
+/// Awalnya mengikuti Telegram; diubah di Pengaturan hanya mengubah
+/// berkas ini di HP, tidak pernah mengubah akun Telegram.
+const LOCAL_PROFILE_FILE: &str = "private-profile.json";
+const LOCAL_PROFILE_PHOTO_PREFIX: &str = "private-profile-photo";
+/// Batas ukuran gambar untuk thumbnail di daftar berkas; gambar
+/// lebih besar tetap bisa dibuka preview/unduh seperti biasa.
+const THUMB_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Batas ukuran preview di dalam aplikasi; berkas lebih besar tetap
+/// bisa diunduh seperti biasa.
+const PREVIEW_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Berkas lama layak dibuatkan thumbnail otomatis (backfill tanpa
+/// membuka pratinjau): gambar/video/audio/PDF yang belum punya
+/// thumbnail kecil dan tidak melebihi batas unduh pratinjau.
+/// Berkas lain tetap ikon format + label ekstensi.
+fn thumbnail_backfill_eligible(mime: &str, size: u64, has_thumbnail: bool) -> bool {
+    !has_thumbnail
+        && size <= PREVIEW_MAX_BYTES
+        && (mime.starts_with("image/")
+            || mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || mime == "application/pdf")
+}
 
 /// Langkah login berikutnya, dikirim ke frontend sebagai JSON bertag:
 /// `{"step":"code_required"}`, `{"step":"password_required","hint":...}`,
@@ -86,6 +117,9 @@ pub struct FileEntry {
     pub modified_at: i64,
     /// Selalu `true`: semua isi vault terenkripsi sebelum diunggah.
     pub encrypted: bool,
+    /// Punya thumbnail kecil terenkripsi di channel (gambar yang
+    /// diunggah sesudah fitur thumbnail ada, atau sudah di-backfill).
+    pub has_thumbnail: bool,
 }
 
 impl From<&Entry> for FileEntry {
@@ -104,8 +138,23 @@ impl From<&Entry> for FileEntry {
             created_at: e.created_at,
             modified_at: e.modified_at,
             encrypted: true,
+            has_thumbnail: e.thumb_part.is_some(),
         }
     }
+}
+
+/// Hasil dekripsi sementara untuk preview gambar/suara/video di
+/// dalam aplikasi. Berkasnya ada di folder privat aplikasi dan
+/// dihapus saat preview ditutup / brankas dikunci.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewFile {
+    pub path: String,
+    pub name: String,
+    pub mime: String,
+    /// `"image"` | `"audio"` | `"video"`.
+    pub kind: String,
+    pub size: u64,
 }
 
 /// Ringkasan state untuk layar awal frontend (camelCase di JSON).
@@ -117,7 +166,10 @@ pub struct AppStatus {
     /// Sesi Telegram tersimpan masih sah (sudah login).
     pub authorized: bool,
     /// Channel `Private` sudah berisi vault (header ditemukan).
-    /// `false` juga bila belum bisa diperiksa (belum login/offline).
+    /// Bila sudah login tapi penemuan gagal, ini `true` (dianggap
+    /// ada) agar UI tidak menawarkan pembuatan brankas baru di atas
+    /// isi lama yang belum terlihat; `false` hanya bila belum login
+    /// atau penemuan selesai dan memang tidak ada header.
     pub vault_exists: bool,
     /// Vault sedang terbuka di memori (passphrase sudah dimasukkan).
     pub vault_open: bool,
@@ -141,6 +193,170 @@ pub struct AccountInfo {
 pub struct AccountsState {
     pub accounts: Vec<AccountInfo>,
     pub active_id: String,
+}
+
+/// Profil Telegram akun aktif untuk frontend (camelCase di JSON:
+/// `firstName`, `lastName`, `username`, `bio`, `phone`).
+/// Field opsional `null` bila memang kosong di Telegram.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserProfile {
+    pub first_name: String,
+    pub last_name: Option<String>,
+    pub username: Option<String>,
+    pub bio: Option<String>,
+    pub phone: Option<String>,
+    /// Path lokal foto yang ditampilkan di Private: awalnya foto
+    /// profil Telegram yang disinkronkan ke folder data aplikasi,
+    /// sesudah diganti di Pengaturan menjadi foto lokal Private
+    /// saja (`None` bila tidak ada foto). Frontend menampilkannya
+    /// lewat asset protocol.
+    pub photo_path: Option<String>,
+    /// `true` bila nama/bio/foto sudah diubah khusus di Private
+    /// (tidak lagi persis mengikuti Telegram).
+    pub local_override: bool,
+}
+
+/// Penimpa profil khusus Private per akun. Field `None` berarti
+/// masih mengikuti Telegram; field terisi hanya berlaku di aplikasi
+/// ini dan tidak pernah dikirim ke Telegram.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct LocalProfile {
+    first_name: Option<String>,
+    last_name: Option<String>,
+    bio: Option<String>,
+    photo_file: Option<String>,
+}
+
+impl LocalProfile {
+    fn is_override(&self) -> bool {
+        self.first_name.is_some()
+            || self.last_name.is_some()
+            || self.bio.is_some()
+            || self.photo_file.is_some()
+    }
+}
+
+impl From<ProfileInfo> for UserProfile {
+    fn from(profile: ProfileInfo) -> Self {
+        Self {
+            first_name: profile.first_name,
+            last_name: profile.last_name,
+            username: profile.username,
+            bio: profile.bio,
+            phone: profile.phone,
+            photo_path: None,
+            local_override: false,
+        }
+    }
+}
+
+/// Kegagalan membuka satu channel kandidat saat `set_passphrase`:
+/// passphrase tidak cocok berarti channel itu sisa percobaan lain
+/// dan boleh dilewati bila channel lain terbuka; kegagalan lain
+/// (jaringan, list_documents, manifest rusak) berarti isi channel
+/// itu tidak diketahui — memilih vault lain yang mungkin kosong
+/// akan menyembunyikan isinya, jadi errornya wajib naik.
+fn candidate_open_failure_is_fatal(error: &Error) -> bool {
+    !matches!(error, Error::WrongPassphrase)
+}
+
+/// Penanda brankas terakhir yang berhasil dibuka di perangkat ini:
+/// channel + vault + revisi/jumlah isi manifest saat terakhir
+/// terlihat. Bukan rahasia (tanpa nama berkas/passphrase), disimpan
+/// per akun agar kunci -> buka lagi memuat manifest yang SAMA dan
+/// tidak diam-diam jatuh ke brankas kosong lain (2026-12-15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultHint {
+    channel_id: i64,
+    vault_id: String,
+    revision: u64,
+    visible_count: usize,
+}
+
+/// Penjaga anti-kosong saat membuka lagi: bila penanda ada, vault
+/// yang terbuka harus vault yang sama, dan isinya tidak boleh
+/// menyusut pada revisi yang sama/lebih lama dari yang terakhir
+/// terlihat di perangkat ini. Revisi lebih baru boleh lebih
+/// sedikit (penghapusan sah dari perangkat lain). Pelanggaran =
+/// error jelas, bukan brankas kosong yang ditampilkan seolah sah.
+fn check_vault_hint(
+    hint: &VaultHint,
+    channel_id: Option<i64>,
+    vault_id: &str,
+    revision: u64,
+    visible_count: usize,
+) -> Result<()> {
+    if channel_id != Some(hint.channel_id) || vault_id != hint.vault_id {
+        return Err(Error::Telegram(
+            "Brankas yang ditemukan bukan brankas terakhir yang dibuka di HP ini, jadi tidak dibuka agar isi lama tidak tertimpa brankas kosong. Periksa internet lalu coba lagi; bila memang ingin mulai baru, pakai Reset di bawah field passphrase."
+                .into(),
+        ));
+    }
+    if revision <= hint.revision && visible_count < hint.visible_count {
+        return Err(Error::Telegram(format!(
+            "Isi brankas yang terbaca lebih sedikit ({visible_count}) dari terakhir terlihat di HP ini ({}), jadi tidak ditampilkan sebagai kosong. Periksa internet lalu coba lagi.",
+            hint.visible_count
+        )));
+    }
+    Ok(())
+}
+
+/// Pilih vault yang dibuka dari kandidat yang sama-sama terbuka
+/// dengan passphrase yang sama. Vault penanda dipilih bila isinya
+/// masih utuh; bila vault penanda terbaca menyusut/kosong padahal
+/// vault lain berisi, vault paling berisi yang dipilih agar isinya
+/// dipulihkan (diserap), bukan ditolak sebagai kosong
+/// (terbaca 0 dari terakhir 6, 2026-12-15).
+/// `stats`: (channel_id, vault_id, revision, visible_count).
+fn pick_chosen_vault(hint: Option<&VaultHint>, stats: &[(Option<i64>, &str, u64, usize)]) -> usize {
+    let richest = stats
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (_, _, revision, visible))| (*visible, *revision))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let Some(hint) = hint else {
+        return richest;
+    };
+    let Some(hint_pos) = stats.iter().position(|(channel_id, vault_id, _, _)| {
+        *channel_id == Some(hint.channel_id) && *vault_id == hint.vault_id
+    }) else {
+        return richest;
+    };
+    let (_, _, revision, visible) = stats[hint_pos];
+    if visible >= hint.visible_count || revision > hint.revision {
+        hint_pos
+    } else {
+        richest
+    }
+}
+
+/// Path foto profil yang diterima core: berkas lokal biasa saja.
+/// `content://` Android disalin ke cache oleh shell sebelum sampai
+/// sini; bila tetap sampai, tolak dengan pesan yang menunjuk sebab
+/// sebenarnya, bukan "berkas tidak ditemukan" yang menyesatkan.
+fn normalize_profile_photo_path(path: &str) -> Result<PathBuf> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(Error::InvalidInput("Path foto profil kosong.".into()));
+    }
+    if path.starts_with("content://") {
+        return Err(Error::InvalidInput(
+            "Foto dari galeri (content://) harus disalin aplikasi ke cache dulu sebelum dipasang sebagai foto profil."
+                .into(),
+        ));
+    }
+    if let Some(rest) = path.strip_prefix("file://") {
+        return Ok(PathBuf::from(rest));
+    }
+    if path.contains("://") {
+        return Err(Error::InvalidInput(
+            "Foto profil harus berkas lokal, bukan URL.".into(),
+        ));
+    }
+    Ok(PathBuf::from(path))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,9 +430,8 @@ impl PrivateCore {
         let path = Self::registry_path(data_dir);
         if path.exists() {
             let raw = std::fs::read(&path)?;
-            let registry: Registry = serde_json::from_slice(&raw).map_err(|e| {
-                Error::InvalidInput(format!("registry akun rusak ({e})"))
-            })?;
+            let registry: Registry = serde_json::from_slice(&raw)
+                .map_err(|e| Error::InvalidInput(format!("registry akun rusak ({e})")))?;
             if registry.accounts.iter().any(|a| a.id == registry.active_id) {
                 return Ok(registry);
             }
@@ -276,16 +491,14 @@ impl PrivateCore {
                     label: a.label.clone(),
                     phone: a.phone.clone(),
                     active: a.id == self.registry.active_id,
-                    has_credentials: self
-                        .account_dir(&a.id)
-                        .join(CREDENTIALS_FILE)
-                        .exists(),
+                    has_credentials: self.account_dir(&a.id).join(CREDENTIALS_FILE).exists(),
                 })
                 .collect(),
         }
     }
 
     fn close_session(&mut self) {
+        self.wipe_previews_and_thumbs();
         self.vault = None;
         self.tg = None;
         self.passphrase = None;
@@ -317,7 +530,11 @@ impl PrivateCore {
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty())
             .unwrap_or_else(|| format!("Akun {n}"));
-        self.registry.accounts.push(AccountRecord { id: id.clone(), label, phone: None });
+        self.registry.accounts.push(AccountRecord {
+            id: id.clone(),
+            label,
+            phone: None,
+        });
         self.activate(&id)?;
         Ok(self.accounts_state())
     }
@@ -345,22 +562,76 @@ impl PrivateCore {
             self.close_session();
         }
         self.registry.accounts.retain(|a| a.id != account_id);
-        let dir = self.account_dir(&account_id);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
-        }
+        // Registry disimpan DULU, baru folder data dibuang: bila
+        // penghapusan folder gagal, akun tetap hilang dari daftar
+        // (dan sesudah aplikasi dibuka lagi), bukan muncul lagi
+        // lengkap dengan profilnya seperti sebelumnya.
         if self.registry.accounts.is_empty() {
+            // Akun kosong pengganti memakai id BARU, bukan id akun
+            // yang baru dihapus: id sama membuat UI/profil lama
+            // terlihat seperti akun terhapus masih ada.
+            let fresh_id = format!(
+                "akun-baru-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            );
             self.registry.accounts.push(AccountRecord {
-                id: "akun-1".into(),
-                label: "Akun 1".into(),
+                id: fresh_id.clone(),
+                label: "Akun baru".into(),
                 phone: None,
             });
-            self.activate("akun-1")?;
+            self.activate(&fresh_id)?;
         } else if was_active {
             let next = self.registry.accounts[0].id.clone();
             self.activate(&next)?;
         } else {
             self.save_registry()?;
+        }
+        let dir = self.account_dir(&account_id);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        Ok(self.accounts_state())
+    }
+
+    /// Ganti label lokal satu akun di registry perangkat ini.
+    /// Hanya nama tampilan di aplikasi; profil Telegram, sesi, dan
+    /// vault akun itu tidak disentuh, termasuk bila akunnya aktif.
+    pub async fn rename_account(
+        &mut self,
+        account_id: String,
+        label: String,
+    ) -> Result<AccountsState> {
+        let label = label.trim().to_string();
+        if label.is_empty() {
+            return Err(Error::InvalidInput("Nama akun tidak boleh kosong.".into()));
+        }
+        if label.chars().count() > 64 {
+            return Err(Error::InvalidInput(
+                "Nama akun maksimal 64 karakter.".into(),
+            ));
+        }
+        let record = self
+            .registry
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| Error::NotFound(format!("akun {account_id}")))?;
+        let previous = std::mem::replace(&mut record.label, label);
+        if let Err(e) = self.save_registry() {
+            // Registry di disk masih label lama; samakan lagi memori
+            // agar UI tidak menampilkan nama yang tidak tersimpan.
+            if let Some(record) = self
+                .registry
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == account_id)
+            {
+                record.label = previous;
+            }
+            return Err(e);
         }
         Ok(self.accounts_state())
     }
@@ -376,6 +647,107 @@ impl PrivateCore {
     }
     fn work_dir(&self) -> PathBuf {
         self.active_dir().join(WORK_DIR)
+    }
+    fn preview_dir(&self) -> PathBuf {
+        self.work_dir().join(PREVIEW_DIR)
+    }
+    fn thumb_dir(&self) -> PathBuf {
+        self.work_dir().join(THUMB_DIR)
+    }
+    /// Id channel vault yang terakhir berhasil dibuka akun ini.
+    /// Hanya petunjuk urutan coba: penemuan tetap mencoba semua
+    /// channel privat berjudul sama dan memilih yang paling berisi,
+    /// jadi id basi tidak bisa menyembunyikan isi.
+    fn saved_channel_id(&self) -> Option<i64> {
+        let raw = std::fs::read(self.active_dir().join(CHANNEL_FILE)).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        value.get("channelId")?.as_i64()
+    }
+    fn save_channel_id(&self, channel_id: i64) {
+        let dir = self.active_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join(CHANNEL_FILE),
+            serde_json::json!({ "channelId": channel_id }).to_string(),
+        );
+    }
+    fn load_vault_hint(&self) -> Option<VaultHint> {
+        let raw = std::fs::read(self.active_dir().join(VAULT_HINT_FILE)).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+    fn save_vault_hint(&self, hint: &VaultHint) {
+        let dir = self.active_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(raw) = serde_json::to_vec(hint) {
+            let _ = std::fs::write(dir.join(VAULT_HINT_FILE), raw);
+        }
+    }
+    /// Catat penanda dari vault yang sedang terbuka (dipanggil
+    /// sesudah buka/buat/reset, sesudah mutasi isi, dan saat kunci).
+    fn remember_open_vault(&self) {
+        if let Some(vault) = &self.vault {
+            if let Some(channel_id) = vault.channel_id() {
+                self.save_vault_hint(&VaultHint {
+                    channel_id,
+                    vault_id: vault.vault_id().to_string(),
+                    revision: vault.manifest().revision,
+                    visible_count: vault.manifest().visible_count(),
+                });
+                self.save_channel_id(channel_id);
+            }
+        }
+    }
+    /// Buang salinan preview saja. Thumbnail TIDAK ikut dibuang di
+    /// sini: menutup preview sebelumnya menghapus cache thumbnail
+    /// sehingga thumbnail di daftar hilang.
+    fn wipe_previews(&self) {
+        let _ = std::fs::remove_dir_all(self.preview_dir());
+    }
+
+    /// Buang preview + thumbnail (plaintext sementara) saat brankas
+    /// dikunci / sesi ditutup / akun diganti.
+    fn wipe_previews_and_thumbs(&self) {
+        self.wipe_previews();
+        let _ = std::fs::remove_dir_all(self.thumb_dir());
+    }
+
+    fn local_profile_path(&self) -> PathBuf {
+        self.active_dir().join(LOCAL_PROFILE_FILE)
+    }
+    fn load_local_profile(&self) -> LocalProfile {
+        std::fs::read(self.local_profile_path())
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default()
+    }
+    fn save_local_profile(&self, profile: &LocalProfile) -> Result<()> {
+        let dir = self.active_dir();
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(self.local_profile_path(), serde_json::to_vec(profile)?)?;
+        Ok(())
+    }
+    /// Terapkan penimpa lokal Private di atas profil Telegram:
+    /// nama/bio/foto lokal menang, username/nomor tetap Telegram.
+    fn apply_local_profile(&self, mut profile: UserProfile) -> UserProfile {
+        let local = self.load_local_profile();
+        let is_override = local.is_override();
+        if let Some(first) = local.first_name.filter(|v| !v.trim().is_empty()) {
+            profile.first_name = first;
+        }
+        if local.last_name.is_some() {
+            profile.last_name = local.last_name.filter(|v| !v.trim().is_empty());
+        }
+        if local.bio.is_some() {
+            profile.bio = local.bio.filter(|v| !v.trim().is_empty());
+        }
+        if let Some(photo_file) = &local.photo_file {
+            let path = self.active_dir().join(photo_file);
+            if path.is_file() {
+                profile.photo_path = Some(path.to_string_lossy().into_owned());
+            }
+        }
+        profile.local_override = is_override;
+        profile
     }
 
     fn load_credentials(data_dir: &Path) -> Result<Option<Credentials>> {
@@ -478,9 +850,32 @@ impl PrivateCore {
         let mut vault_exists = false;
         if authorized {
             if let Some(tg) = self.tg.as_mut() {
-                // Hanya mencari, tidak membuat channel.
-                if let Ok(Some(_)) = tg.find_private_channel(VAULT_CHANNEL_TITLE).await {
-                    vault_exists = Vault::header_exists(tg).await.unwrap_or(false);
+                // Hanya mencari, tidak membuat channel. Semua channel
+                // privat berjudul sama (utama + arsip) diperiksa: isi
+                // bisa ada di channel sisa percobaan lama mana pun.
+                // Error penemuan/header TIDAK dilaporkan sebagai
+                // "vault tidak ada" — itu mengarahkan UI ke pembuatan
+                // brankas baru padahal isi lama mungkin ada. Anggap
+                // ada; set_passphrase akan mengulang penemuan dan
+                // menaikkan error aslinya bila memang gagal.
+                match tg.find_private_channels(VAULT_CHANNEL_TITLE).await {
+                    Ok(candidates) => {
+                        for candidate in candidates {
+                            let mut probe = tg.fork();
+                            if probe.select_channel(candidate.id).is_err() {
+                                vault_exists = true;
+                                break;
+                            }
+                            match Vault::header_exists(&probe).await {
+                                Ok(true) | Err(_) => {
+                                    vault_exists = true;
+                                    break;
+                                }
+                                Ok(false) => {}
+                            }
+                        }
+                    }
+                    Err(_) => vault_exists = true,
                 }
             }
         }
@@ -588,6 +983,9 @@ impl PrivateCore {
     ///   Passphrase salah untuk vault yang ada = error, dan koneksi
     ///   dibangun ulang dari sesi tersimpan pada percobaan berikutnya.
     pub async fn set_passphrase(&mut self, passphrase: String) -> Result<()> {
+        // Spasi di ujung dari keyboard HP bukan bagian passphrase:
+        // buat dan buka memakai bentuk yang sama persis.
+        let passphrase = passphrase.trim().to_string();
         if passphrase.chars().count() < 8 {
             return Err(Error::InvalidInput(
                 "passphrase minimal 8 karakter; frasa panjang lebih baik".into(),
@@ -617,19 +1015,177 @@ impl PrivateCore {
         let mut tg = self.tg.take().expect("tg ada setelah ensure_tg");
         let index_path = self.index_path();
         let work_dir = self.work_dir();
+        let hint = self.load_vault_hint();
+        let saved_channel = hint
+            .as_ref()
+            .map(|h| h.channel_id)
+            .or_else(|| self.saved_channel_id());
         let opened = async {
-            tg.find_or_create_private_channel(VAULT_CHANNEL_TITLE)
-                .await?;
-            if Vault::header_exists(&tg).await? {
-                Vault::open_existing(tg, &passphrase, &index_path, &work_dir).await
-            } else {
-                Vault::create_new(tg, &passphrase, &index_path, &work_dir).await
+            // Coba SEMUA channel privat berjudul "Private": percobaan
+            // lama bisa membuat channel kedua berjudul sama, dan
+            // folder/berkas user ada di salah satunya. Memilih yang
+            // pertama ketemu membuat isi terlihat hilang sesudah
+            // install ulang (2026-12-15). Yang dipakai adalah vault
+            // yang manifest-nya paling berisi; folder dari vault lain
+            // yang se-passphrase digabungkan ke dalamnya.
+            let mut candidates = tg.find_private_channels(VAULT_CHANNEL_TITLE).await?;
+            if candidates.is_empty() && hint.is_some() {
+                // Pernah ada brankas di HP ini tapi channelnya tidak
+                // ditemukan: jangan buat channel/brankas kosong baru.
+                return Err(Error::Telegram(
+                    "Channel brankas terakhir tidak ditemukan, jadi brankas kosong baru tidak dibuat. Periksa internet/akun Telegram lalu coba lagi."
+                        .into(),
+                ));
             }
+            if let Some(hint) = &hint {
+                if !candidates.iter().any(|c| c.id == hint.channel_id) {
+                    return Err(Error::Telegram(
+                        "Channel brankas terakhir tidak ditemukan di daftar channel, jadi brankas lain yang mungkin kosong tidak dibuka. Periksa internet/akun Telegram lalu coba lagi."
+                            .into(),
+                    ));
+                }
+            }
+            if candidates.is_empty() {
+                candidates.push(
+                    tg.create_private_channel(
+                        VAULT_CHANNEL_TITLE,
+                        "Private encrypted drive vault. Do not delete.",
+                    )
+                    .await?,
+                );
+            }
+            // Channel yang terakhir berhasil dibuka dicoba duluan,
+            // tapi tetap bukan satu-satunya yang diperiksa.
+            candidates.sort_by_key(|c| Some(c.id) != saved_channel);
+            let mut opened_vaults: Vec<Vault> = Vec::new();
+            let mut saw_header = false;
+            let mut last_error: Option<Error> = None;
+            let mut fatal_error: Option<Error> = None;
+            for candidate in &candidates {
+                let mut probe = tg.fork();
+                probe.select_channel(candidate.id)?;
+                // Satu channel gagal diperiksa tidak menggagalkan
+                // channel lain yang bisa dibuka; errornya hanya
+                // naik bila tidak ada vault yang berhasil dibuka,
+                // dan tidak pernah berubah jadi vault kosong baru.
+                match Vault::header_exists(&probe).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        saw_header = true;
+                        if fatal_error.is_none() {
+                            fatal_error = Some(e);
+                        }
+                        continue;
+                    }
+                }
+                saw_header = true;
+                match Vault::open_existing(probe, &passphrase, &index_path, &work_dir).await {
+                    Ok(vault) => opened_vaults.push(vault),
+                    Err(e) => {
+                        if candidate_open_failure_is_fatal(&e) && fatal_error.is_none() {
+                            fatal_error = Some(e);
+                        } else if last_error.is_none() {
+                            last_error = Some(e);
+                        }
+                    }
+                }
+            }
+            // Satu channel gagal diperiksa tidak menggagalkan total
+            // bila channel lain berhasil dibuka (unduhan 0 byte
+            // satu dokumen, 2026-12-15). Penjaga penanda di bawah
+            // tetap menolak hasil yang lebih kosong dari terakhir
+            // terlihat. Error hanya naik bila tidak ada yang terbuka.
+            if opened_vaults.is_empty() {
+                if let Some(e) = fatal_error {
+                    return Err(Error::Telegram(format!(
+                        "Channel brankas tidak bisa diperiksa ({e}). Brankas baru/kosong tidak dibuat agar isi lama tidak tertimpa; periksa internet lalu coba lagi."
+                    )));
+                }
+            }
+            if opened_vaults.is_empty() {
+                if saw_header || hint.is_some() {
+                    return Err(last_error.unwrap_or(Error::WrongPassphrase));
+                }
+                // Belum ada vault di channel mana pun: buat di channel
+                // pertama (yang tersimpan bila ada).
+                let mut fresh = tg.fork();
+                fresh.select_channel(candidates[0].id)?;
+                return Vault::create_new(fresh, &passphrase, &index_path, &work_dir).await;
+            }
+            // Vault penanda dipilih bila isinya utuh. Bila vault
+            // penanda terbaca menyusut/kosong, vault paling berisi
+            // yang dipilih dan isi vault lain diserap ke dalamnya:
+            // isi dipulihkan, bukan ditolak sebagai kosong
+            // (terbaca 0 dari terakhir 6, 2026-12-15).
+            let stats: Vec<(Option<i64>, &str, u64, usize)> = opened_vaults
+                .iter()
+                .map(|v| {
+                    (
+                        v.channel_id(),
+                        v.vault_id(),
+                        v.manifest().revision,
+                        v.manifest().visible_count(),
+                    )
+                })
+                .collect();
+            let chosen_pos = pick_chosen_vault(hint.as_ref(), &stats);
+            let mut chosen = opened_vaults.remove(chosen_pos);
+            let chosen_revision = chosen.manifest().revision;
+            let chosen_is_hint = hint.as_ref().is_some_and(|hint| {
+                chosen.channel_id() == Some(hint.channel_id)
+                    && chosen.vault_id() == hint.vault_id
+            });
+            let needs_absorb = hint
+                .as_ref()
+                .is_some_and(|hint| chosen.manifest().visible_count() < hint.visible_count);
+            if needs_absorb {
+                // Serap folder + berkas semua vault lain (salin part
+                // antar-channel) sampai isi terakhir terlihat kembali.
+                for other in opened_vaults {
+                    let (other_tg, other_master, other_manifest) = other.into_parts();
+                    chosen.absorb(other_tg, other_master, other_manifest).await?;
+                }
+            } else {
+                // Ambil manifest vault lain lalu buang vault-nya
+                // sebelum await: Index (RefCell) tidak Sync, future
+                // harus Send. Folder saja digabung di jalur normal;
+                // berkas channel lain tidak disalin tanpa kebutuhan
+                // pemulihan agar membuka brankas tetap cepat.
+                let other_manifests: Vec<_> =
+                    opened_vaults.iter().map(|v| v.manifest().clone()).collect();
+                drop(opened_vaults);
+                for other_manifest in &other_manifests {
+                    chosen.merge_folders_from(other_manifest).await?;
+                }
+            }
+            if let Some(hint) = &hint {
+                if chosen_is_hint {
+                    check_vault_hint(
+                        hint,
+                        chosen.channel_id(),
+                        chosen.vault_id(),
+                        chosen_revision,
+                        chosen.manifest().visible_count(),
+                    )?;
+                } else if chosen.manifest().visible_count() < hint.visible_count {
+                    // Sudah diserap dari semua vault yang terbuka tapi
+                    // isi tetap kurang: data memang tidak ditemukan,
+                    // jangan tampilkan kosong seolah sah.
+                    return Err(Error::Telegram(format!(
+                        "Isi brankas yang terbaca ({}) masih lebih sedikit dari terakhir terlihat di HP ini ({}), dan tidak ditemukan di channel brankas lain. Jangan reset dulu; periksa internet/akun Telegram lalu coba lagi.",
+                        chosen.manifest().visible_count(),
+                        hint.visible_count
+                    )));
+                }
+            }
+            Ok(chosen)
         }
         .await;
         match opened {
             Ok(vault) => {
                 self.vault = Some(vault);
+                self.remember_open_vault();
                 self.passphrase = Some(passphrase);
                 Ok(())
             }
@@ -642,14 +1198,248 @@ impl PrivateCore {
         }
     }
 
+    /// Reset brankas akun aktif: header + manifest lama di channel
+    /// dihapus, brankas baru dibuat dengan passphrase baru, lalu
+    /// langsung terbuka. Wajib konfirmasi ketik persis `RESET` dari UI
+    /// karena berkas lama tidak bisa dibuka lagi sesudah ini (part
+    /// terenkripsinya tertinggal yatim di channel). Jalan keluar bila
+    /// header lama dari percobaan pertama mengunci passphrase yang
+    /// benar, atau passphrase memang lupa.
+    pub async fn reset_vault(
+        &mut self,
+        confirmation: String,
+        new_passphrase: String,
+    ) -> Result<()> {
+        if confirmation.trim() != "RESET" {
+            return Err(Error::InvalidInput(
+                "reset dibatalkan: ketik RESET persis untuk mengonfirmasi".into(),
+            ));
+        }
+        let new_passphrase = new_passphrase.trim().to_string();
+        if new_passphrase.chars().count() < 8 {
+            return Err(Error::InvalidInput(
+                "passphrase baru minimal 8 karakter; frasa panjang lebih baik".into(),
+            ));
+        }
+        let was_open = self.vault.is_some();
+        if let Some(vault) = self.vault.take() {
+            self.tg = Some(vault.into_telegram());
+        }
+        self.passphrase = None;
+        let authorized = {
+            let tg = self.ensure_tg().await?;
+            was_open || tg.is_authorized().await?
+        };
+        if !authorized {
+            return Err(Error::InvalidInput(
+                "belum login ke Telegram; selesaikan login dulu".into(),
+            ));
+        }
+        let mut tg = self.tg.take().expect("tg ada setelah ensure_tg");
+        let index_path = self.index_path();
+        let work_dir = self.work_dir();
+        let saved_channel = self.saved_channel_id();
+        let reset = async {
+            // Reset channel yang benar-benar berisi vault bila ada
+            // beberapa channel berjudul sama (utama + arsip), yang
+            // terakhir berhasil dibuka didahulukan; kalau tidak ada
+            // header di mana pun, pakai kandidat pertama / buat baru.
+            // Error penemuan/header naik: reset tidak boleh mendarat
+            // di channel kosong yang salah hanya karena channel
+            // berisi gagal diperiksa.
+            let mut candidates = tg.find_private_channels(VAULT_CHANNEL_TITLE).await?;
+            candidates.sort_by_key(|c| Some(c.id) != saved_channel);
+            let mut target = None;
+            for candidate in &candidates {
+                let mut probe = tg.fork();
+                probe.select_channel(candidate.id)?;
+                if Vault::header_exists(&probe).await? {
+                    target = Some(candidate.id);
+                    break;
+                }
+            }
+            match target.or_else(|| candidates.first().map(|c| c.id)) {
+                Some(id) => tg.select_channel(id)?,
+                None => {
+                    tg.create_private_channel(
+                        VAULT_CHANNEL_TITLE,
+                        "Private encrypted drive vault. Do not delete.",
+                    )
+                    .await?;
+                }
+            }
+            Vault::reset(tg, &new_passphrase, &index_path, &work_dir).await
+        }
+        .await;
+        match reset {
+            Ok(vault) => {
+                self.vault = Some(vault);
+                self.remember_open_vault();
+                self.passphrase = Some(new_passphrase);
+                Ok(())
+            }
+            Err(e) => {
+                self.tg = None;
+                Err(e)
+            }
+        }
+    }
+
     /// Kunci vault: buang vault + passphrase dari state. Koneksi
     /// Telegram dikembalikan ke facade agar buka lagi tidak perlu OTP.
     pub async fn lock_vault(&mut self) -> Result<()> {
+        // Kunci hanya mengunci sesi: catat penanda vault ini agar
+        // buka lagi memuat manifest yang sama, bukan yang kosong.
+        self.remember_open_vault();
+        self.wipe_previews_and_thumbs();
         if let Some(vault) = self.vault.take() {
             self.tg = Some(vault.into_telegram());
         }
         self.passphrase = None;
         Ok(())
+    }
+
+    /// Koneksi untuk operasi profil: vault terbuka meminjamkan
+    /// koneksinya (vault tetap terbuka), selain itu koneksi login
+    /// yang ada/dibangun dari sesi tersimpan. Wajib sudah login;
+    /// profil tidak pernah mengubah/menghapus sesi.
+    async fn profile_telegram(&mut self) -> Result<&TelegramDrive> {
+        if self.vault.is_some() {
+            return Ok(self.vault.as_ref().expect("vault ada").telegram());
+        }
+        let authorized = {
+            let tg = self.ensure_tg().await?;
+            tg.is_authorized().await?
+        };
+        if !authorized {
+            return Err(Error::InvalidInput(
+                "belum login ke Telegram; selesaikan login dulu untuk melihat profil".into(),
+            ));
+        }
+        Ok(self.tg.as_ref().expect("tg ada setelah ensure_tg"))
+    }
+
+    /// Profil akun aktif untuk ditampilkan di Private. Awalnya
+    /// disinkronkan dari Telegram (nama/bio/foto); bila pengguna
+    /// mengubahnya di Pengaturan, penimpa lokal Private yang menang
+    /// dan akun Telegram tidak berubah. Kegagalan unduh foto
+    /// Telegram tidak menggagalkan profil: cache lama dipakai.
+    pub async fn get_profile(&mut self) -> Result<UserProfile> {
+        let profile: UserProfile = self.profile_telegram().await?.get_profile().await?.into();
+        let profile = self.with_profile_photo(profile).await;
+        Ok(self.apply_local_profile(profile))
+    }
+
+    async fn with_profile_photo(&mut self, mut profile: UserProfile) -> UserProfile {
+        let dest = self.work_dir().join("profile-photo.jpg");
+        let downloaded = match self.profile_telegram().await {
+            Ok(tg) => tg.download_profile_photo(&dest).await.ok().flatten(),
+            Err(_) => None,
+        };
+        profile.photo_path = downloaded
+            .or_else(|| dest.exists().then(|| dest.clone()))
+            .map(|path| path.to_string_lossy().into_owned());
+        profile
+    }
+
+    /// Ubah nama depan/belakang + bio khusus di Private saja.
+    /// Disimpan lokal per akun di HP; akun Telegram TIDAK diubah.
+    /// Mengembalikan profil tampilan terbaru (Telegram + penimpa
+    /// lokal). Bila Telegram sedang tidak terjangkau tapi penimpa
+    /// lokal sudah ada, perubahan lokal tetap disimpan.
+    pub async fn update_profile(
+        &mut self,
+        first_name: String,
+        last_name: String,
+        bio: String,
+    ) -> Result<UserProfile> {
+        let first_name = first_name.trim().to_string();
+        let last_name = last_name.trim().to_string();
+        let bio = bio.trim().to_string();
+        if first_name.is_empty() || first_name.chars().count() > 64 {
+            return Err(Error::InvalidInput(
+                "Nama depan wajib diisi, maksimal 64 karakter.".into(),
+            ));
+        }
+        if last_name.chars().count() > 64 {
+            return Err(Error::InvalidInput(
+                "Nama belakang maksimal 64 karakter.".into(),
+            ));
+        }
+        if bio.chars().count() > 70 {
+            return Err(Error::InvalidInput("Bio maksimal 70 karakter.".into()));
+        }
+        let mut local = self.load_local_profile();
+        local.first_name = Some(first_name);
+        local.last_name = Some(last_name);
+        local.bio = Some(bio);
+        self.save_local_profile(&local)?;
+        match self.get_profile().await {
+            Ok(profile) => Ok(profile),
+            Err(e) => {
+                // Perubahan lokal sudah tersimpan; jangan laporkan
+                // gagal hanya karena sinkron Telegram sedang putus.
+                let _ = e;
+                Ok(self.apply_local_profile(UserProfile {
+                    first_name: String::new(),
+                    last_name: None,
+                    username: None,
+                    bio: None,
+                    phone: None,
+                    photo_path: None,
+                    local_override: false,
+                }))
+            }
+        }
+    }
+
+    /// Hapus penimpa lokal Private: nama/bio/foto kembali mengikuti
+    /// akun Telegram persis seperti awal sinkron.
+    pub async fn clear_local_profile(&mut self) -> Result<UserProfile> {
+        let local = self.load_local_profile();
+        if let Some(photo_file) = &local.photo_file {
+            let _ = std::fs::remove_file(self.active_dir().join(photo_file));
+        }
+        let _ = std::fs::remove_file(self.local_profile_path());
+        self.get_profile().await
+    }
+
+    /// Pasang foto akun khusus di Private saja: berkas disalin ke
+    /// folder data akun ini di HP, foto profil Telegram TIDAK
+    /// diubah. Path `content://` Android harus sudah disalin shell
+    /// ke cache; core menolaknya dengan pesan jelas (lihat
+    /// `normalize_profile_photo_path`).
+    pub async fn set_profile_photo(&mut self, path: String) -> Result<()> {
+        let path = normalize_profile_photo_path(&path)?;
+        let metadata = std::fs::metadata(&path)
+            .map_err(|_| Error::NotFound("berkas foto tidak ditemukan".into()))?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(Error::InvalidInput(
+                "Berkas foto kosong atau bukan berkas.".into(),
+            ));
+        }
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .filter(|e| ["jpg", "jpeg", "png", "webp"].contains(&e.as_str()))
+            .ok_or_else(|| Error::InvalidInput("Foto harus gambar JPG, PNG, atau WebP.".into()))?;
+        let dir = self.active_dir();
+        std::fs::create_dir_all(&dir)?;
+        let photo_file = format!("{LOCAL_PROFILE_PHOTO_PREFIX}.{ext}");
+        let dest = dir.join(&photo_file);
+        // Salin ke sementara lalu rename agar foto lama tidak rusak
+        // bila penyalinan terputus di tengah.
+        let tmp = dir.join(format!("{LOCAL_PROFILE_PHOTO_PREFIX}.tmp"));
+        std::fs::copy(&path, &tmp)?;
+        std::fs::rename(&tmp, &dest)?;
+        let mut local = self.load_local_profile();
+        if let Some(old) = &local.photo_file {
+            if *old != photo_file {
+                let _ = std::fs::remove_file(dir.join(old));
+            }
+        }
+        local.photo_file = Some(photo_file);
+        self.save_local_profile(&local)
     }
 
     fn vault_mut(&mut self) -> Result<&mut Vault> {
@@ -684,7 +1474,9 @@ impl PrivateCore {
     ) -> Result<FileEntry> {
         let vault = self.vault_mut()?;
         let id = vault.create_folder(name.trim(), parent_id).await?;
-        Self::entry_or_err(vault, &id)
+        let entry = Self::entry_or_err(vault, &id);
+        self.remember_open_vault();
+        entry
     }
 
     /// Unggah file lokal (path dari dialog file) ke folder tujuan.
@@ -694,21 +1486,46 @@ impl PrivateCore {
         local_path: String,
         folder_id: Option<String>,
     ) -> Result<FileEntry> {
+        self.upload_file_with_progress(local_path, folder_id, None, Arc::new(|_| {}))
+            .await
+    }
+
+    /// Seperti `upload_file`, tapi `on_progress` dipanggil berkala
+    /// dengan byte plaintext yang sudah terunggah dari totalnya,
+    /// agar UI menampilkan persen + MB selama unggah berjalan.
+    pub async fn upload_file_with_progress(
+        &mut self,
+        local_path: String,
+        folder_id: Option<String>,
+        thumb_path: Option<String>,
+        on_progress: Arc<dyn Fn(Progress) + Send + Sync>,
+    ) -> Result<FileEntry> {
         let path = PathBuf::from(&local_path);
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|n| !n.trim().is_empty())
-            .ok_or_else(|| Error::InvalidInput(format!("path file tidak valid: {local_path}")))?;
+            .ok_or_else(|| Error::InvalidInput("path berkas tidak valid".into()))?;
         if !path.is_file() {
-            return Err(Error::NotFound(format!("file lokal {local_path}")));
+            return Err(Error::NotFound(format!("berkas lokal {name}")));
         }
         let mime = guess_mime(&name).map(str::to_string);
+        // Thumbnail kecil dari shell (Android BitmapFactory); gagal
+        // baca thumbnail tidak menggagalkan unggahan berkasnya.
+        let thumb = thumb_path.and_then(|thumb_path| {
+            let bytes = std::fs::read(&thumb_path).ok()?;
+            if bytes.is_empty() || bytes.len() > 1024 * 1024 {
+                return None;
+            }
+            Some((bytes, "image/jpeg".to_string()))
+        });
         let vault = self.vault_mut()?;
         let id = vault
-            .upload_file(&path, folder_id, &name, mime, &|_| {})
+            .upload_file(&path, folder_id, &name, mime, thumb, &on_progress)
             .await?;
-        Self::entry_or_err(vault, &id)
+        let entry = Self::entry_or_err(vault, &id);
+        self.remember_open_vault();
+        entry
     }
 
     /// Unduh + dekripsi file ke `dest_path` (path dari dialog simpan).
@@ -735,12 +1552,218 @@ impl PrivateCore {
         Ok(dest.to_string_lossy().into_owned())
     }
 
+    /// Dekripsi berkas gambar/suara/video ke salinan sementara di
+    /// folder privat aplikasi untuk diputar/dilihat di dalam aplikasi.
+    /// Salinan di-cache per berkas selama brankas terbuka (geser
+    /// bolak-balik antar gambar tidak mengunduh ulang dan tidak
+    /// memicu FLOOD_WAIT), lalu dibuang saat brankas dikunci /
+    /// akun diganti / `clear_previews` — plaintext tidak tertinggal
+    /// di penyimpanan bersama HP.
+    pub async fn preview_file(&mut self, file_id: String) -> Result<PreviewFile> {
+        let preview_dir = self.preview_dir();
+        let vault = self.vault_mut()?;
+        let entry = Self::entry_or_err(vault, &file_id)?;
+        if entry.is_folder {
+            return Err(Error::InvalidInput("folder tidak bisa dipratinjau".into()));
+        }
+        let mime = entry
+            .mime
+            .clone()
+            .or_else(|| guess_mime(&entry.name).map(str::to_string))
+            .ok_or_else(|| {
+                Error::InvalidInput(
+                    "format berkas ini belum bisa dipratinjau; unduh untuk membukanya".into(),
+                )
+            })?;
+        let kind = if mime.starts_with("image/") {
+            "image"
+        } else if mime.starts_with("audio/") {
+            "audio"
+        } else if mime.starts_with("video/") {
+            "video"
+        } else {
+            return Err(Error::InvalidInput(
+                "pratinjau hanya untuk gambar, suara, dan video; unduh untuk membukanya".into(),
+            ));
+        };
+        if entry.size > PREVIEW_MAX_BYTES {
+            return Err(Error::InvalidInput(format!(
+                "berkas ini {} MB, terlalu besar untuk pratinjau di dalam aplikasi; unduh untuk membukanya",
+                entry.size / (1024 * 1024)
+            )));
+        }
+        let dir = preview_dir.join(&entry.id);
+        std::fs::create_dir_all(&dir)?;
+        let dest = dir.join(safe_preview_name(&entry.name));
+        // Cache pratinjau: salinan utuh (ukuran persis) dipakai lagi
+        // tanpa request ke Telegram sama sekali.
+        let cached = std::fs::metadata(&dest)
+            .map(|m| m.is_file() && m.len() == entry.size)
+            .unwrap_or(false);
+        if !cached {
+            vault.download_file(&file_id, &dest, &|_| {}).await?;
+        }
+        Ok(PreviewFile {
+            path: dest.to_string_lossy().into_owned(),
+            name: entry.name,
+            mime,
+            kind: kind.to_string(),
+            size: entry.size,
+        })
+    }
+
+    /// Thumbnail untuk daftar berkas (gambar/video/audio/PDF):
+    /// salinan sementara di folder privat aplikasi (di-cache per
+    /// berkas selama brankas terbuka, dibuang saat dikunci) agar
+    /// gambar terlihat di daftar tanpa harus dibuka dulu.
+    /// `Ok(None)` untuk bukan gambar / gambar terlalu besar:
+    /// frontend menampilkan ikon berkas seperti biasa.
+    pub async fn thumbnail_file(&mut self, file_id: String) -> Result<Option<String>> {
+        let thumb_dir = self.thumb_dir();
+        let vault = self.vault_mut()?;
+        let entry = Self::entry_or_err(vault, &file_id)?;
+        if entry.is_folder {
+            return Ok(None);
+        }
+        let mime = entry
+            .mime
+            .clone()
+            .or_else(|| guess_mime(&entry.name).map(str::to_string));
+        let mime = mime.as_deref().unwrap_or("");
+        let is_image = mime.starts_with("image/");
+        // Gambar, video (frame), audio (sampul), PDF (halaman pertama)
+        // punya thumbnail kecil terenkripsi sejak unggah.
+        if !(is_image
+            || mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || mime == "application/pdf")
+        {
+            return Ok(None);
+        }
+        let ext = entry
+            .name
+            .rsplit('.')
+            .next()
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| ["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"].contains(&e.as_str()))
+            .unwrap_or_else(|| "jpg".to_string());
+        std::fs::create_dir_all(&thumb_dir)?;
+        let dest = thumb_dir.join(format!("{}.{ext}", entry.id));
+        if dest.is_file() && std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) > 0 {
+            return Ok(Some(dest.to_string_lossy().into_owned()));
+        }
+        // Jalur cepat: thumbnail kecil terenkripsi di channel,
+        // diunduh+dekripsi saja (puluhan KB), bukan berkas asli.
+        let thumb_dest = thumb_dir.join(format!("{}.jpg", entry.id));
+        if vault.download_thumbnail(&file_id, &thumb_dest).await? {
+            return Ok(Some(thumb_dest.to_string_lossy().into_owned()));
+        }
+        // Berkas lama belum punya thumbnail: gambar diunduh asli
+        // sekali ini lalu frontend menyimpan thumbnail kecilnya
+        // (backfill). Video/audio/PDF/gambar besar dibuatkan
+        // thumbnail otomatis oleh `backfill_thumbnail` di shell
+        // (antre satu-satu di frontend, hormati FLOOD_WAIT),
+        // tanpa harus membuka pratinjau dulu.
+        if !is_image || entry.size > THUMB_MAX_BYTES {
+            return Ok(None);
+        }
+        vault.download_file(&file_id, &dest, &|_| {}).await?;
+        Ok(Some(dest.to_string_lossy().into_owned()))
+    }
+
+    /// Unduh berkas asli lama ke salinan sementara khusus sumber
+    /// thumbnail (gambar/video/audio/PDF belum ber-thumbnail),
+    /// agar shell bisa membuat thumbnail kecilnya otomatis tanpa
+    /// pengguna membuka pratinjau. `Ok(None)` bila tidak layak
+    /// (sudah punya thumbnail / format lain / terlalu besar).
+    /// Pemanggil wajib menghapus salinan itu sesudah selesai.
+    pub async fn thumbnail_source_file(&mut self, file_id: String) -> Result<Option<String>> {
+        let thumb_dir = self.thumb_dir();
+        let vault = self.vault_mut()?;
+        let entry = Self::entry_or_err(vault, &file_id)?;
+        if entry.is_folder {
+            return Ok(None);
+        }
+        let mime = entry
+            .mime
+            .clone()
+            .or_else(|| guess_mime(&entry.name).map(str::to_string))
+            .unwrap_or_default();
+        if !thumbnail_backfill_eligible(&mime, entry.size, entry.has_thumbnail) {
+            return Ok(None);
+        }
+        let dir = thumb_dir.join("source").join(&entry.id);
+        std::fs::create_dir_all(&dir)?;
+        let dest = dir.join(safe_preview_name(&entry.name));
+        let cached = std::fs::metadata(&dest)
+            .map(|m| m.is_file() && m.len() == entry.size)
+            .unwrap_or(false);
+        if !cached {
+            vault.download_file(&file_id, &dest, &|_| {}).await?;
+        }
+        Ok(Some(dest.to_string_lossy().into_owned()))
+    }
+
+    /// Simpan thumbnail kecil dari byte JPEG/PNG (backfill otomatis
+    /// di shell), terenkripsi di channel.
+    pub async fn store_thumbnail_bytes(&mut self, file_id: String, bytes: Vec<u8>) -> Result<()> {
+        let mime = if bytes.starts_with(&[0xff, 0xd8]) {
+            "image/jpeg"
+        } else if bytes.starts_with(b"\x89PNG") {
+            "image/png"
+        } else {
+            return Err(Error::InvalidInput("thumbnail harus JPEG atau PNG".into()));
+        };
+        let vault = self.vault_mut()?;
+        vault.store_thumbnail(&file_id, &bytes, mime).await?;
+        self.remember_open_vault();
+        Ok(())
+    }
+
+    /// Simpan thumbnail kecil (base64 JPEG/PNG dari frontend) untuk
+    /// berkas lama yang belum punya thumbnail, terenkripsi di
+    /// channel. Sesudah ini `thumbnail_file` memakai jalur cepat.
+    pub async fn store_thumbnail(&mut self, file_id: String, data_base64: String) -> Result<()> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data_base64.trim())
+            .map_err(|_| Error::InvalidInput("data thumbnail tidak valid".into()))?;
+        self.store_thumbnail_bytes(file_id, bytes).await
+    }
+
+    /// Hapus salinan preview sementara (preview ditutup di UI).
+    pub async fn clear_previews(&mut self) -> Result<()> {
+        self.wipe_previews();
+        Ok(())
+    }
+
     /// Hapus file, atau folder beserta seluruh isinya (tombstone di
     /// manifest dulu, lalu dokumen Telegram-nya dihapus).
     pub async fn delete_file(&mut self, file_id: String) -> Result<()> {
         let vault = self.vault_mut()?;
         vault.delete(&file_id).await?;
+        self.remember_open_vault();
         Ok(())
+    }
+}
+
+/// Nama berkas preview yang aman dipakai sebagai path lokal.
+fn safe_preview_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "pratinjau".to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -753,12 +1776,22 @@ fn guess_mime(name: &str) -> Option<&'static str> {
         "png" => "image/png",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "heic" | "heif" => "image/heic",
         "pdf" => "application/pdf",
         "txt" => "text/plain",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
-        "mp4" => "video/mp4",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "mp4" | "m4v" => "video/mp4",
         "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
         "zip" => "application/zip",
         _ => return None,
     })
@@ -767,6 +1800,21 @@ fn guess_mime(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_backfill_eligible_covers_old_media_only() {
+        assert!(thumbnail_backfill_eligible("video/mp4", 10_000_000, false));
+        assert!(thumbnail_backfill_eligible("audio/mpeg", 5_000_000, false));
+        assert!(thumbnail_backfill_eligible("application/pdf", 5_000_000, false));
+        assert!(thumbnail_backfill_eligible("image/jpeg", 50_000_000, false));
+        assert!(!thumbnail_backfill_eligible("video/mp4", 10_000_000, true));
+        assert!(!thumbnail_backfill_eligible("application/zip", 10_000_000, false));
+        assert!(!thumbnail_backfill_eligible(
+            "video/mp4",
+            PREVIEW_MAX_BYTES + 1,
+            false
+        ));
+    }
 
     #[tokio::test]
     async fn credentials_persist_privately_and_reload() {
@@ -785,7 +1833,11 @@ mod tests {
         core.setup_credentials(12345678, "0123456789abcdef0123456789abcdef".into())
             .await
             .unwrap();
-        let path = dir.path().join(ACCOUNTS_DIR).join("akun-1").join(CREDENTIALS_FILE);
+        let path = dir
+            .path()
+            .join(ACCOUNTS_DIR)
+            .join("akun-1")
+            .join(CREDENTIALS_FILE);
         assert!(path.exists());
         #[cfg(unix)]
         {
@@ -836,6 +1888,40 @@ mod tests {
             .set_passphrase("frasa-yang-cukup-panjang".into())
             .await
             .is_err());
+
+        // Reset tanpa konfirmasi ketik persis RESET ditolak sebelum
+        // menyentuh jaringan, begitu pula passphrase baru pendek.
+        assert!(core
+            .reset_vault("reset".into(), "frasa-baru-yang-panjang".into())
+            .await
+            .is_err());
+        assert!(core
+            .reset_vault("".into(), "frasa-baru-yang-panjang".into())
+            .await
+            .is_err());
+        assert!(core
+            .reset_vault("RESET".into(), "pendek".into())
+            .await
+            .is_err());
+        // Konfirmasi benar tapi belum ada kredensial/login: tetap
+        // ditolak, bukan panik dan bukan reset diam-diam.
+        assert!(core
+            .reset_vault("RESET".into(), "frasa-baru-yang-panjang".into())
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn preview_mime_and_safe_name() {
+        assert_eq!(guess_mime("foto.JPG"), Some("image/jpeg"));
+        assert_eq!(guess_mime("rekaman.m4a"), Some("audio/mp4"));
+        assert_eq!(guess_mime("lagu.flac"), Some("audio/flac"));
+        assert_eq!(guess_mime("video.mp4"), Some("video/mp4"));
+        assert_eq!(guess_mime("klip.webm"), Some("video/webm"));
+        assert_eq!(guess_mime("arsip.zip"), Some("application/zip"));
+        assert_eq!(safe_preview_name("../../etc/passwd"), "_.._etc_passwd");
+        assert_eq!(safe_preview_name("foto liburan.jpg"), "foto liburan.jpg");
+        assert_eq!(safe_preview_name("..."), "pratinjau");
     }
 
     #[test]
@@ -874,7 +1960,9 @@ mod tests {
     async fn multi_account_isolated_switch_and_remove() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = PrivateCore::new(dir.path().to_path_buf()).unwrap();
-        core.setup_credentials(11111111, "a".repeat(32)).await.unwrap();
+        core.setup_credentials(11111111, "a".repeat(32))
+            .await
+            .unwrap();
 
         let state = core.add_account(Some("Akun kedua".into())).await.unwrap();
         assert_eq!(state.accounts.len(), 2);
@@ -883,7 +1971,9 @@ mod tests {
         assert!(core.credentials.is_none());
         assert!(!state.accounts[1].has_credentials);
         assert!(state.accounts[0].has_credentials);
-        core.setup_credentials(22222222, "b".repeat(32)).await.unwrap();
+        core.setup_credentials(22222222, "b".repeat(32))
+            .await
+            .unwrap();
 
         // Ganti balik: kredensial akun pertama utuh terpisah.
         let state = core.switch_account("akun-1".into()).await.unwrap();
@@ -896,13 +1986,219 @@ mod tests {
         assert_eq!(state.accounts.len(), 1);
         assert!(!dir.path().join(ACCOUNTS_DIR).join("akun-2").exists());
 
-        // Hapus akun terakhir: dibuat akun kosong baru.
+        // Hapus akun terakhir: dibuat akun kosong baru dengan id
+        // berbeda (id sama membuat profil lama terlihat masih ada)
+        // dan folder data akun terhapus benar-benar hilang.
         let state = core.remove_account("akun-1".into()).await.unwrap();
         assert_eq!(state.accounts.len(), 1);
+        assert_ne!(state.accounts[0].id, "akun-1");
+        assert_eq!(state.active_id, state.accounts[0].id);
+        assert!(!dir.path().join(ACCOUNTS_DIR).join("akun-1").exists());
         assert!(core.credentials.is_none());
 
         // Registry bertahan sesudah dibuka lagi.
         let mut core2 = PrivateCore::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(core2.list_accounts().await.unwrap().accounts.len(), 1);
+    }
+
+    #[test]
+    fn vault_hint_rejects_other_or_shrunken_vault() {
+        // Regresi 2026-12-15: kunci lalu buka lagi isi hilang
+        // kosong. Vault lain / isi menyusut di revisi sama ditolak;
+        // revisi lebih baru (hapus sah perangkat lain) diterima.
+        let hint = VaultHint {
+            channel_id: 10,
+            vault_id: "vault-isi".into(),
+            revision: 3,
+            visible_count: 2,
+        };
+        assert!(check_vault_hint(&hint, Some(10), "vault-isi", 3, 2).is_ok());
+        assert!(check_vault_hint(&hint, Some(10), "vault-isi", 4, 0).is_ok());
+        assert!(check_vault_hint(&hint, Some(11), "vault-isi", 3, 2).is_err());
+        assert!(check_vault_hint(&hint, Some(10), "vault-kosong", 3, 0).is_err());
+        assert!(check_vault_hint(&hint, Some(10), "vault-isi", 3, 0).is_err());
+        assert!(check_vault_hint(&hint, Some(10), "vault-isi", 2, 1).is_err());
+    }
+
+    #[test]
+    fn pick_chosen_vault_recovers_when_hint_vault_reads_empty() {
+        // Regresi 2026-12-15: isi terbaca 0 dari terakhir 6.
+        // Vault penanda kosong, vault lain berisi 6: yang berisi
+        // dipilih untuk pemulihan, bukan ditolak.
+        let hint = VaultHint {
+            channel_id: 10,
+            vault_id: "vault-penanda".into(),
+            revision: 5,
+            visible_count: 6,
+        };
+        let stats = vec![
+            (Some(10), "vault-penanda", 5, 0),
+            (Some(11), "vault-isi", 3, 6),
+        ];
+        assert_eq!(pick_chosen_vault(Some(&hint), &stats), 1);
+        // Vault penanda utuh: tetap dipilih walau vault lain sama isi.
+        let stats = vec![
+            (Some(10), "vault-penanda", 5, 6),
+            (Some(11), "vault-isi", 3, 6),
+        ];
+        assert_eq!(pick_chosen_vault(Some(&hint), &stats), 0);
+        // Revisi penanda lebih baru dengan isi lebih sedikit
+        // (hapus sah perangkat lain): penanda tetap dipilih.
+        let stats = vec![
+            (Some(10), "vault-penanda", 6, 2),
+            (Some(11), "vault-isi", 3, 6),
+        ];
+        assert_eq!(pick_chosen_vault(Some(&hint), &stats), 0);
+        // Tanpa penanda: paling berisi.
+        assert_eq!(pick_chosen_vault(None, &stats), 1);
+    }
+
+    #[tokio::test]
+    async fn rename_account_persists_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = PrivateCore::new(dir.path().to_path_buf()).unwrap();
+        core.add_account(Some("Kedua".into())).await.unwrap();
+
+        // Rename akun nonaktif maupun aktif hanya label lokal.
+        let state = core
+            .rename_account("akun-1".into(), "  Utama  ".into())
+            .await
+            .unwrap();
+        assert_eq!(state.accounts[0].label, "Utama");
+        assert_eq!(state.active_id, "akun-2");
+        let state = core
+            .rename_account("akun-2".into(), "Kerja".into())
+            .await
+            .unwrap();
+        assert_eq!(state.accounts[1].label, "Kerja");
+
+        assert!(core
+            .rename_account("akun-1".into(), "   ".into())
+            .await
+            .is_err());
+        assert!(core
+            .rename_account("akun-1".into(), "a".repeat(65))
+            .await
+            .is_err());
+        assert!(core
+            .rename_account("tidak-ada".into(), "Baru".into())
+            .await
+            .is_err());
+        // Label lama tidak berubah oleh rename yang ditolak.
+        assert_eq!(
+            core.list_accounts().await.unwrap().accounts[0].label,
+            "Utama"
+        );
+
+        // Bertahan sesudah aplikasi dibuka lagi.
+        let mut core2 = PrivateCore::new(dir.path().to_path_buf()).unwrap();
+        let state = core2.list_accounts().await.unwrap();
+        assert_eq!(state.accounts[0].label, "Utama");
+        assert_eq!(state.accounts[1].label, "Kerja");
+    }
+
+    #[test]
+    fn user_profile_json_shape_is_camel_case() {
+        let profile = UserProfile::from(ProfileInfo {
+            first_name: "Jhon".into(),
+            last_name: None,
+            username: Some("jhon".into()),
+            bio: Some("halo".into()),
+            phone: Some("+6281234567890".into()),
+        });
+        assert_eq!(
+            serde_json::to_value(&profile).unwrap(),
+            serde_json::json!({
+                "firstName": "Jhon",
+                "lastName": null,
+                "username": "jhon",
+                "bio": "halo",
+                "photoPath": null,
+                "localOverride": false,
+                "phone": "+6281234567890",
+            })
+        );
+    }
+
+    #[test]
+    fn profile_photo_path_normalization() {
+        assert_eq!(
+            normalize_profile_photo_path("/tmp/foto.jpg").unwrap(),
+            PathBuf::from("/tmp/foto.jpg")
+        );
+        assert_eq!(
+            normalize_profile_photo_path("file:///tmp/foto.jpg").unwrap(),
+            PathBuf::from("/tmp/foto.jpg")
+        );
+        // content:// tanpa salinan cache shell: error jelas.
+        let err = normalize_profile_photo_path("content://media/external/images/1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("content://"), "{err}");
+        assert!(normalize_profile_photo_path("https://contoh/foto.jpg").is_err());
+        assert!(normalize_profile_photo_path("  ").is_err());
+    }
+
+    #[test]
+    fn candidate_open_failure_fatal_except_wrong_passphrase() {
+        assert!(!candidate_open_failure_is_fatal(&Error::WrongPassphrase));
+        assert!(candidate_open_failure_is_fatal(&Error::Telegram(
+            "koneksi terputus".into()
+        )));
+        assert!(candidate_open_failure_is_fatal(&Error::Manifest(
+            "rusak".into()
+        )));
+        assert!(candidate_open_failure_is_fatal(&Error::NotFound(
+            "header".into()
+        )));
+    }
+
+    #[tokio::test]
+    async fn profile_without_credentials_is_clear_error_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = PrivateCore::new(dir.path().to_path_buf()).unwrap();
+        assert!(core.get_profile().await.is_err());
+        // Nama/bio khusus Private disimpan lokal saja, tidak perlu
+        // jaringan dan tidak mengubah Telegram.
+        let local = core
+            .update_profile("Nama Private".into(), "".into(), "bio lokal".into())
+            .await
+            .unwrap();
+        assert_eq!(local.first_name, "Nama Private");
+        assert!(local.local_override);
+        // Foto khusus Private disalin lokal saja, tanpa jaringan
+        // dan tanpa mengubah foto profil Telegram.
+        let photo = dir.path().join("foto-pilihan.jpg");
+        std::fs::write(&photo, b"jpeg-contoh").unwrap();
+        core.set_profile_photo(photo.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        let local = core.load_local_profile();
+        assert!(local.is_override());
+        let copied = dir
+            .path()
+            .join(ACCOUNTS_DIR)
+            .join("akun-1")
+            .join(local.photo_file.as_deref().unwrap());
+        assert_eq!(std::fs::read(&copied).unwrap(), b"jpeg-contoh");
+        // Nama lokal menang di atas profil Telegram pada apply.
+        let applied = core.apply_local_profile(UserProfile::from(ProfileInfo {
+            first_name: "Nama Telegram".into(),
+            last_name: None,
+            username: Some("pengguna".into()),
+            bio: None,
+            phone: None,
+        }));
+        assert_eq!(applied.first_name, "Nama Private");
+        assert_eq!(applied.username.as_deref(), Some("pengguna"));
+        assert!(applied.photo_path.unwrap().ends_with(".jpg"));
+
+        // content:// ditolak sebelum menyentuh jaringan/sesi.
+        let err = core
+            .set_profile_photo("content://media/external/images/1".into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("content://"), "{err}");
     }
 }

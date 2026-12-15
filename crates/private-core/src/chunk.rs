@@ -59,6 +59,11 @@ pub fn part_document_name(file_id: &str, index: u32) -> String {
     format!("private_{file_id}_part-{index:04}.bin")
 }
 
+/// Caption / nama dokumen thumbnail terenkripsi satu berkas gambar.
+pub fn thumb_document_name(file_id: &str) -> String {
+    format!("private_{file_id}_thumb.bin")
+}
+
 pub fn manifest_document_name(vault_id: &str, revision: u64) -> String {
     format!("private_{vault_id}_manifest-{revision:08}.bin")
 }

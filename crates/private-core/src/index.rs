@@ -54,6 +54,19 @@ impl Index {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
+        // Migrasi: thumbnail terenkripsi per berkas (JSON PartRef +
+        // mime) agar snapshot indeks bisa memulihkan manifest utuh.
+        let has_thumb: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('entries') WHERE name='thumb_json'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if !has_thumb {
+            conn.execute_batch("ALTER TABLE entries ADD COLUMN thumb_json TEXT")?;
+        }
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         Ok(Self { conn })
     }
@@ -65,8 +78,8 @@ impl Index {
         tx.execute("DELETE FROM entries", [])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO entries (id,name,parent_id,kind,size,mime,created_at,modified_at,deleted,deleted_at,wrapped_key_b64)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO entries (id,name,parent_id,kind,size,mime,created_at,modified_at,deleted,deleted_at,wrapped_key_b64,thumb_json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             )?;
             for e in &manifest.entries {
                 stmt.execute(params![
@@ -84,6 +97,7 @@ impl Index {
                     e.deleted as i64,
                     e.deleted_at,
                     e.wrapped_key_b64,
+                    serde_json::to_string(&(&e.thumb_part, &e.thumb_mime)).ok(),
                 ])?;
             }
         }
@@ -150,6 +164,8 @@ impl Index {
             deleted_at: row.get(9)?,
             wrapped_key_b64: row.get(10)?,
             parts: Vec::new(),
+            thumb_part: None,
+            thumb_mime: None,
         })
     }
 
@@ -173,6 +189,50 @@ impl Index {
 
     const COLS: &'static str =
         "id,name,parent_id,kind,size,mime,created_at,modified_at,deleted,deleted_at,wrapped_key_b64";
+
+    /// Snapshot manifest terakhir yang pernah ditulis ke indeks ini,
+    /// lengkap dengan part + kunci terbungkus + thumbnail. Dipakai
+    /// memulihkan isi bila manifest di channel terbaca kosong/
+    /// menyusut padahal perangkat ini terakhir melihat isi yang
+    /// lebih banyak (2026-12-15): indeks lokal adalah salinan
+    /// terakhir yang sah, bukan sekadar cache tampilan.
+    pub fn load_snapshot(&self) -> Result<Option<Manifest>> {
+        let vault_id: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key='vault_id'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(vault_id) = vault_id else {
+            return Ok(None);
+        };
+        let revision = self.manifest_revision()?.unwrap_or(0);
+        let sql = format!("SELECT {},thumb_json FROM entries", Self::COLS);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            let mut entry = self.row_to_entry(r)?;
+            if let Some(raw) = r.get::<_, Option<String>>(11)? {
+                if let Ok((thumb_part, thumb_mime)) =
+                    serde_json::from_str::<(Option<PartRef>, Option<String>)>(&raw)
+                {
+                    entry.thumb_part = thumb_part;
+                    entry.thumb_mime = thumb_mime;
+                }
+            }
+            Ok(entry)
+        })?;
+        let mut entries: Vec<Entry> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for entry in &mut entries {
+            self.load_parts(entry)?;
+        }
+        Ok(Some(Manifest {
+            version: 1,
+            vault_id,
+            revision,
+            updated_at: 0,
+            entries,
+        }))
+    }
 
     /// Visible children of a folder (folders first), without parts loaded.
     pub fn list_children(&self, parent_id: Option<&str>) -> Result<Vec<Entry>> {
@@ -267,6 +327,26 @@ mod tests {
         assert_eq!(got.parts.len(), 1);
         assert_eq!(got.parts[0].message_id, 7);
         assert_eq!(idx.stats().unwrap(), (2, 5010));
+
+        // Snapshot indeks memulihkan manifest utuh (part + thumbnail)
+        // bila manifest channel terbaca kosong.
+        let mut with_thumb = m.clone();
+        with_thumb.entries[1].thumb_part = Some(PartRef {
+            index: u32::MAX,
+            message_id: 99,
+            plain_len: 100,
+            cipher_len: 128,
+            cipher_sha256: "ef".into(),
+        });
+        with_thumb.entries[1].thumb_mime = Some("image/jpeg".into());
+        idx.replace_all(&with_thumb).unwrap();
+        let snapshot = idx.load_snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.vault_id, "vault-1");
+        assert_eq!(snapshot.visible_count(), 3);
+        let snap_file = snapshot.get(&file_id).unwrap();
+        assert_eq!(snap_file.parts[0].message_id, 7);
+        assert_eq!(snap_file.thumb_part.as_ref().unwrap().message_id, 99);
+        assert_eq!(snap_file.thumb_mime.as_deref(), Some("image/jpeg"));
 
         // Tombstones disappear from listing/search/stats after re-sync.
         m.mark_deleted(&file_id).unwrap();

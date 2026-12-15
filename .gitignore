@@ -19,3 +19,4 @@ local.properties
 .kotlin/
 build/
 src-tauri/gen/android/.tauri/
+signing/

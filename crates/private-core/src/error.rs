@@ -21,7 +21,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Crypto(m) => write!(f, "crypto error: {m}"),
-            Error::WrongPassphrase => write!(f, "wrong passphrase"),
+            Error::WrongPassphrase => write!(f, "Passphrase tidak cocok dengan header brankas di channel. Periksa lagi, atau reset brankas bila header lama dari percobaan pertama yang mengunci."),
             Error::Manifest(m) => write!(f, "manifest error: {m}"),
             Error::Index(e) => write!(f, "index error: {e}"),
             Error::Io(e) => write!(f, "io error: {e}"),

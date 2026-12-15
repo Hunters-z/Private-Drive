@@ -1,3 +1,4 @@
+import java.io.File
 import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -14,6 +15,18 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// Stable local signing: signing/keystore.properties + keystore live outside
+// version control (see root .gitignore). When present, debug and release
+// builds use the same certificate so installs can overwrite each other.
+// When absent (fresh clone), builds fall back to the default debug key.
+val keystorePropertiesFile = rootProject.file("../../../signing/keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
+}
+val hasStableSigning = keystoreProperties.getProperty("storeFile") != null
+
 android {
     compileSdk = 37
     namespace = "id.privdrive.app"
@@ -25,8 +38,24 @@ android {
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+    signingConfigs {
+        if (hasStableSigning) {
+            create("stable") {
+                storeFile = File(
+                    keystorePropertiesFile.parentFile,
+                    keystoreProperties.getProperty("storeFile")
+                )
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
     buildTypes {
         getByName("debug") {
+            if (hasStableSigning) {
+                signingConfig = signingConfigs.getByName("stable")
+            }
             manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
             isJniDebuggable = true
@@ -39,6 +68,9 @@ android {
             }
         }
         getByName("release") {
+            if (hasStableSigning) {
+                signingConfig = signingConfigs.getByName("stable")
+            }
             optimization {
                enable = true
             }

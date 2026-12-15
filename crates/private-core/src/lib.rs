@@ -29,4 +29,7 @@ pub use error::{Error, Result};
 
 /// Facade untuk shell Tauri (state + alur setup/login/passphrase/file).
 #[cfg(feature = "telegram")]
-pub use facade::{AccountInfo, AccountsState, AppStatus, FileEntry, LoginStep, PrivateCore};
+pub use facade::{
+    AccountInfo, AccountsState, AppStatus, FileEntry, LoginStep, PreviewFile, PrivateCore,
+    UserProfile,
+};

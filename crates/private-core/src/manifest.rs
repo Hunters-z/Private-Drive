@@ -63,6 +63,15 @@ pub struct Entry {
     /// Uploaded parts in order (files only).
     #[serde(default)]
     pub parts: Vec<PartRef>,
+    /// Thumbnail kecil terenkripsi (gambar saja), dibuat saat unggah
+    /// agar daftar berkas tidak perlu mengunduh berkas asli hanya
+    /// untuk menampilkan pratinjau kecil. Dokumennya di channel
+    /// (`private_<id>_thumb.bin`), terenkripsi dengan kunci berkas
+    /// yang sama; `None` untuk berkas lama/bukan gambar.
+    #[serde(default)]
+    pub thumb_part: Option<PartRef>,
+    #[serde(default)]
+    pub thumb_mime: Option<String>,
 }
 
 impl Entry {
@@ -81,6 +90,8 @@ impl Entry {
             deleted_at: None,
             wrapped_key_b64: None,
             parts: Vec::new(),
+            thumb_part: None,
+            thumb_mime: None,
         }
     }
 
@@ -122,6 +133,11 @@ impl Manifest {
     fn touch(&mut self) {
         self.revision += 1;
         self.updated_at = now_unix();
+    }
+
+    /// Naikkan revisi sesudah thumbnail berkas dicatat di manifest.
+    pub fn touch_for_thumbnail(&mut self) {
+        self.touch();
     }
 
     pub fn get(&self, id: &str) -> Option<&Entry> {
@@ -240,6 +256,9 @@ impl Manifest {
                 e.deleted = true;
                 e.deleted_at = Some(now);
                 message_ids.extend(e.parts.iter().map(|p| p.message_id));
+                if let Some(thumb) = &e.thumb_part {
+                    message_ids.push(thumb.message_id);
+                }
             }
         }
         self.touch();
@@ -257,6 +276,86 @@ impl Manifest {
             self.touch();
         }
         removed
+    }
+
+    /// Gabungkan folder (hanya folder) dari manifest lain yang terbuka
+    /// dengan passphrase yang sama. Dipakai memulihkan folder yang
+    /// dibuat di vault/header/channel sisa percobaan lama: folder tidak
+    /// punya dokumen part, jadi aman dipindah. Berkas digabung terpisah
+    /// di `drive` karena part + kunci terbungkusnya harus disesuaikan.
+    /// Mengembalikan jumlah folder yang benar-benar ditambahkan.
+    pub fn merge_folders_from(&mut self, other: &Manifest) -> usize {
+        let before = self.entries.len();
+        self.merge_folders_mapped(other);
+        self.entries.len() - before
+    }
+
+    /// Seperti [`Manifest::merge_folders_from`], plus peta id folder
+    /// manifest lain -> id folder di manifest ini. Folder yang namanya
+    /// bentrok dengan folder yang sudah ada dipetakan ke folder yang
+    /// ada itu, agar berkas di dalamnya tetap bisa dipulihkan ke
+    /// tempat yang benar, bukan hilang karena induknya tidak ketemu.
+    pub fn merge_folders_mapped(
+        &mut self,
+        other: &Manifest,
+    ) -> std::collections::HashMap<String, String> {
+        let mut map = std::collections::HashMap::new();
+        let mut added = 0;
+        // Ulangi sampai tidak ada kemajuan agar folder anak yang
+        // induknya ikut digabung tetap masuk.
+        loop {
+            let mut progress = false;
+            for entry in &other.entries {
+                if entry.kind != EntryKind::Folder || entry.deleted {
+                    continue;
+                }
+                if map.contains_key(&entry.id) {
+                    continue;
+                }
+                if self.get(&entry.id).is_some() {
+                    map.insert(entry.id.clone(), entry.id.clone());
+                    progress = true;
+                    continue;
+                }
+                // Induk di manifest ini: root, folder yang sudah
+                // dipetakan, atau folder yang memang sudah ada.
+                let parent = match &entry.parent_id {
+                    None => None,
+                    Some(pid) => match map.get(pid) {
+                        Some(mapped) => Some(mapped.clone()),
+                        None => match self.get(pid) {
+                            Some(p) if p.kind == EntryKind::Folder && !p.deleted => {
+                                Some(pid.clone())
+                            }
+                            _ => continue,
+                        },
+                    },
+                };
+                if let Some(clash) = self.entries.iter().find(|e| {
+                    !e.deleted
+                        && e.kind == EntryKind::Folder
+                        && e.parent_id == parent
+                        && e.name.eq_ignore_ascii_case(&entry.name)
+                }) {
+                    map.insert(entry.id.clone(), clash.id.clone());
+                    progress = true;
+                    continue;
+                }
+                let mut folder = entry.clone();
+                folder.parent_id = parent;
+                map.insert(entry.id.clone(), folder.id.clone());
+                self.entries.push(folder);
+                added += 1;
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        if added > 0 {
+            self.touch();
+        }
+        map
     }
 
     pub fn visible_count(&self) -> usize {
@@ -384,6 +483,37 @@ mod tests {
         assert_eq!(m.purge_tombstones(0), 0);
         assert_eq!(m.purge_tombstones(now_unix() + 10), 2);
         assert_eq!(m.entries.len(), 0);
+    }
+
+    #[test]
+    fn merge_folders_recovers_folder_from_other_manifest() {
+        // Regresi 2026-12-15: folder dibuat di vault sisa percobaan
+        // lama, lalu install ulang membuka vault kosong yang lebih
+        // baru dan foldernya terlihat hilang.
+        let mut chosen = Manifest::new("vault-baru");
+        let mut other = Manifest::new("vault-lama");
+        let folder = Entry::new_folder("Contoh", None);
+        let fid = folder.id.clone();
+        other.add(folder).unwrap();
+        let sub = Entry::new_folder("Di dalam", Some(fid.clone()));
+        other.add(sub).unwrap();
+        let mut file = Entry::new_file("foto.jpg", Some(fid), 10, None);
+        file.parts.push(PartRef {
+            index: 0,
+            message_id: 7,
+            plain_len: 10,
+            cipher_len: 38,
+            cipher_sha256: "cd".into(),
+        });
+        other.add(file).unwrap();
+
+        assert_eq!(chosen.merge_folders_from(&other), 2);
+        assert_eq!(chosen.visible_count(), 2);
+        assert!(chosen.children(None).iter().any(|e| e.name == "Contoh"));
+        // Berkas tidak ikut: part-nya milik channel asal.
+        assert!(!chosen.entries.iter().any(|e| e.name == "foto.jpg"));
+        // Menggabung lagi tidak menggandakan.
+        assert_eq!(chosen.merge_folders_from(&other), 0);
     }
 
     #[test]

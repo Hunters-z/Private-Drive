@@ -3,7 +3,7 @@
 //! hasil, dan `Serialize` untuk tipe yang dikirim ke frontend.
 //! Fungsi ini tidak pernah dijalankan (tidak menyentuh jaringan/akun).
 
-use private_core::{AppStatus, FileEntry, LoginStep, PrivateCore};
+use private_core::{AccountsState, AppStatus, FileEntry, LoginStep, PrivateCore, UserProfile};
 use std::path::PathBuf;
 
 fn assert_serialize<T: serde::Serialize>() {}
@@ -13,6 +13,8 @@ async fn shell_contract(core: &mut PrivateCore) {
     assert_serialize::<AppStatus>();
     assert_serialize::<FileEntry>();
     assert_serialize::<LoginStep>();
+    assert_serialize::<AccountsState>();
+    assert_serialize::<UserProfile>();
 
     let _: PrivateCore = PrivateCore::new(PathBuf::from("/tmp")).unwrap();
     let _: AppStatus = core.app_status().await.unwrap();
@@ -46,4 +48,17 @@ async fn shell_contract(core: &mut PrivateCore) {
         .await
         .unwrap();
     let _: () = core.lock_vault().await.unwrap();
+    let _: UserProfile = core.get_profile().await.unwrap();
+    let _: UserProfile = core
+        .update_profile("Jhon".to_string(), "".to_string(), "bio".to_string())
+        .await
+        .unwrap();
+    let _: () = core
+        .set_profile_photo("/tmp/foto.jpg".to_string())
+        .await
+        .unwrap();
+    let _: AccountsState = core
+        .rename_account("akun-1".to_string(), "Utama".to_string())
+        .await
+        .unwrap();
 }

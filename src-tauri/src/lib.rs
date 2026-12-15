@@ -38,7 +38,11 @@
 //! }
 //! ```
 
-use private_core::{AccountsState, AppStatus, FileEntry, LoginStep, PrivateCore};
+use private_core::{
+    AccountsState, AppStatus, FileEntry, LoginStep, PreviewFile, PrivateCore, UserProfile,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tauri::{Manager, State};
 use tokio::sync::Mutex;
 
@@ -149,21 +153,336 @@ async fn create_folder(
         .map_err(err)
 }
 
+/// Salinan cache hasil plugin Android untuk URI `content://`.
+#[cfg(target_os = "android")]
+#[derive(serde::Deserialize)]
+struct CopiedFile {
+    path: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    name: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    size: u64,
+}
+
+/// Handle plugin Kotlin `ContentCopyPlugin` (Android saja).
+#[cfg(target_os = "android")]
+struct ContentCopy(tauri::plugin::PluginHandle<tauri::Wry>);
+
+#[cfg(target_os = "android")]
+fn content_copy_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("content-copy")
+        .setup(|app, api| {
+            let handle = api.register_android_plugin("id.privdrive.app", "ContentCopyPlugin")?;
+            app.manage(ContentCopy(handle));
+            Ok(())
+        })
+        .build()
+}
+
+/// Handle plugin Kotlin `SecurePassphrasePlugin` (Android saja):
+/// passphrase terenkripsi Android Keystore, dibuka sidik jari/PIN.
+#[cfg(target_os = "android")]
+struct SecurePassphrase(tauri::plugin::PluginHandle<tauri::Wry>);
+
+#[cfg(target_os = "android")]
+fn secure_passphrase_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("secure-passphrase")
+        .setup(|app, api| {
+            let handle =
+                api.register_android_plugin("id.privdrive.app", "SecurePassphrasePlugin")?;
+            app.manage(SecurePassphrase(handle));
+            Ok(())
+        })
+        .build()
+}
+
+/// Status opsi ingat passphrase akun ini di HP ini.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PassphraseRememberStatus {
+    available: bool,
+    stored: bool,
+}
+
+#[cfg(target_os = "android")]
+#[derive(serde::Deserialize)]
+struct UnlockedPassphrase {
+    passphrase: String,
+}
+
+/// Status ingat passphrase: tersedia (kunci layar + Android 9+)
+/// dan sudah tersimpan terenkripsi untuk akun ini atau belum.
+#[tauri::command]
+async fn passphrase_remember_status(
+    app: tauri::AppHandle,
+    account_id: String,
+) -> Result<PassphraseRememberStatus, String> {
+    #[cfg(target_os = "android")]
+    {
+        return app
+            .state::<SecurePassphrase>()
+            .0
+            .run_mobile_plugin_async(
+                "passphraseStatus",
+                serde_json::json!({ "accountId": account_id }),
+            )
+            .await
+            .map_err(|_| "status ingat passphrase tidak bisa dibaca".to_string());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (&app, &account_id);
+        Ok(PassphraseRememberStatus {
+            available: false,
+            stored: false,
+        })
+    }
+}
+
+/// Simpan passphrase terenkripsi Android Keystore (konfirmasi
+/// sidik jari/PIN). Hanya dipanggil sesudah passphrase terbukti
+/// membuka brankas, atau dari Pengaturan sesudah diverifikasi.
+#[tauri::command]
+async fn passphrase_remember_store(
+    app: tauri::AppHandle,
+    account_id: String,
+    passphrase: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let _: serde_json::Value = app
+            .state::<SecurePassphrase>()
+            .0
+            .run_mobile_plugin_async(
+                "storePassphrase",
+                serde_json::json!({ "accountId": account_id, "passphrase": passphrase }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (&app, &account_id, &passphrase);
+        Err("Ingat passphrase hanya tersedia di Android dengan kunci layar.".into())
+    }
+}
+
+/// Buka passphrase tersimpan dengan sidik jari/PIN; hasilnya hanya
+/// dipakai frontend untuk membuka brankas, tidak disimpan lagi.
+#[tauri::command]
+async fn passphrase_remember_unlock(
+    app: tauri::AppHandle,
+    account_id: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let unlocked: UnlockedPassphrase = app
+            .state::<SecurePassphrase>()
+            .0
+            .run_mobile_plugin_async(
+                "unlockPassphrase",
+                serde_json::json!({ "accountId": account_id }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(unlocked.passphrase);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (&app, &account_id);
+        Err("Ingat passphrase hanya tersedia di Android dengan kunci layar.".into())
+    }
+}
+
+/// Matikan ingat passphrase akun ini: kunci Keystore + ciphertext
+/// dihapus dari HP ini.
+#[tauri::command]
+async fn passphrase_remember_clear(
+    app: tauri::AppHandle,
+    account_id: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let _: serde_json::Value = app
+            .state::<SecurePassphrase>()
+            .0
+            .run_mobile_plugin_async(
+                "clearPassphrase",
+                serde_json::json!({ "accountId": account_id }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (&app, &account_id);
+        Ok(())
+    }
+}
+
+/// Salin URI `content://` Android ke cache aplikasi lewat plugin
+/// Kotlin (ContentResolver); mengembalikan path berkas salinannya.
+/// Pemanggil wajib menghapus salinan itu sesudah selesai/gagal
+/// (`remove_copied_cache`).
+#[cfg(target_os = "android")]
+async fn copy_content_to_cache(
+    app: &tauri::AppHandle,
+    uri: &str,
+) -> Result<std::path::PathBuf, String> {
+    let copied: CopiedFile = app
+        .state::<ContentCopy>()
+        .0
+        .run_mobile_plugin_async("copyToCache", serde_json::json!({ "uri": uri }))
+        .await
+        .map_err(|_| "berkas pilihan tidak bisa dibaca dari penyimpanan HP".to_string())?;
+    Ok(std::path::PathBuf::from(copied.path))
+}
+
+/// Hapus salinan cache hasil `copy_content_to_cache` beserta folder
+/// sementaranya; tidak boleh tertinggal, berhasil atau gagal.
+#[cfg(target_os = "android")]
+fn remove_copied_cache(cache_file: &std::path::Path) {
+    let _ = std::fs::remove_file(cache_file);
+    if let Some(dir) = cache_file.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Buat thumbnail JPEG kecil dari berkas lokal lewat plugin Android
+/// (gambar/video frame/sampul audio/PDF, maks 320px). `None` bila tidak bisa /
+/// gagal: unggahan tetap jalan tanpa thumbnail.
+#[cfg(target_os = "android")]
+async fn make_thumbnail(app: &tauri::AppHandle, path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !["jpg","jpeg","png","webp","bmp","gif","heic","heif","mp4","mov","mkv","webm","avi","m4v","3gp","mp3","m4a","aac","ogg","flac","wav","pdf"].contains(&ext.as_str()) {
+        return None;
+    }
+    let made: CopiedFile = app
+        .state::<ContentCopy>()
+        .0
+        .run_mobile_plugin_async(
+            "makeThumbnail",
+            serde_json::json!({ "path": path.to_string_lossy() }),
+        )
+        .await
+        .ok()?;
+    Some(std::path::PathBuf::from(made.path))
+}
+
+/// Event progres unggah ke frontend lewat Channel Tauri:
+/// persen + byte terunggah dari total, dikirim berkala selama
+/// unggah berjalan (bukan tiba-tiba selesai).
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadProgress {
+    done_bytes: u64,
+    total_bytes: u64,
+    percent: u32,
+}
+
+fn progress_channel(
+    channel: tauri::ipc::Channel<UploadProgress>,
+) -> Arc<dyn Fn(private_core::drive::Progress) + Send + Sync> {
+    // Batasi event: kirim hanya saat persen berubah atau tiap
+    // 1 MB, agar berkas besar tidak membanjiri frontend.
+    let last_percent = Arc::new(AtomicU64::new(u64::MAX));
+    let last_done = Arc::new(AtomicU64::new(0));
+    Arc::new(move |progress| {
+        let percent = if progress.total_bytes == 0 {
+            100
+        } else {
+            ((progress.done_bytes as f64 / progress.total_bytes as f64) * 100.0)
+                .floor()
+                .clamp(0.0, 99.0) as u64
+        };
+        let prev_percent = last_percent.swap(percent, Ordering::Relaxed);
+        let prev_done = last_done.swap(progress.done_bytes, Ordering::Relaxed);
+        if percent != prev_percent
+            || progress.done_bytes.saturating_sub(prev_done) >= 1024 * 1024
+        {
+            let _ = channel.send(UploadProgress {
+                done_bytes: progress.done_bytes,
+                total_bytes: progress.total_bytes,
+                percent: percent as u32,
+            });
+        }
+    })
+}
+
 /// Unggah file lokal `local_path` ke folder tujuan (`None` = root).
+/// Di Android dialog pilih berkas mengembalikan URI `content://` yang
+/// tidak bisa dibuka sebagai path: isinya disalin dulu lewat
+/// ContentResolver ke cache aplikasi (plugin Kotlin), nama asli berkas
+/// dipertahankan, salinan cache dihapus sesudah unggah selesai/gagal.
 /// Enkripsi (bila passphrase terpasang) urusan core.
 #[tauri::command]
 async fn upload_file(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     local_path: String,
     folder_id: Option<String>,
+    on_progress: tauri::ipc::Channel<UploadProgress>,
 ) -> Result<FileEntry, String> {
-    state
+    let on_progress = progress_channel(on_progress);
+    #[cfg(target_os = "android")]
+    if local_path.starts_with("content://") {
+        let cache_file = copy_content_to_cache(&app, &local_path).await?;
+        // Thumbnail kecil dibuat dari salinan cache sebelum unggah,
+        // dienkripsi core bersama berkasnya.
+        let thumb_file = make_thumbnail(&app, &cache_file).await;
+        let result = state
+            .core
+            .lock()
+            .await
+            .upload_file_with_progress(
+                cache_file.to_string_lossy().into_owned(),
+                folder_id,
+                thumb_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                on_progress,
+            )
+            .await
+            .map_err(err);
+        if let Some(thumb_file) = &thumb_file {
+            remove_copied_cache(thumb_file);
+        }
+        remove_copied_cache(&cache_file);
+        return result;
+    }
+    // Dialog desktop kadang memberi URI file://; core butuh path biasa.
+    let local_path = local_path
+        .strip_prefix("file://")
+        .map(str::to_string)
+        .unwrap_or(local_path);
+    #[cfg(target_os = "android")]
+    let thumb_file = make_thumbnail(&app, std::path::Path::new(&local_path)).await;
+    #[cfg(not(target_os = "android"))]
+    let thumb_file: Option<std::path::PathBuf> = None;
+    #[cfg(not(target_os = "android"))]
+    let _ = &app;
+    let result = state
         .core
         .lock()
         .await
-        .upload_file(local_path, folder_id)
+        .upload_file_with_progress(
+            local_path,
+            folder_id,
+            thumb_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            on_progress,
+        )
         .await
-        .map_err(err)
+        .map_err(err);
+    #[cfg(target_os = "android")]
+    if let Some(thumb_file) = &thumb_file {
+        remove_copied_cache(thumb_file);
+    }
+    result
 }
 
 /// Unduh file ke `dest_path`; mengembalikan path akhir file hasil unduhan.
@@ -180,6 +499,117 @@ async fn download_file(
         .download_file(file_id, dest_path)
         .await
         .map_err(err)
+}
+
+/// Dekripsi sementara berkas gambar/suara/video untuk preview di
+/// dalam aplikasi. Salinannya di folder privat aplikasi.
+#[tauri::command]
+async fn preview_file(
+    state: State<'_, AppState>,
+    file_id: String,
+) -> Result<PreviewFile, String> {
+    state
+        .core
+        .lock()
+        .await
+        .preview_file(file_id)
+        .await
+        .map_err(err)
+}
+
+/// Thumbnail di daftar berkas (gambar/video/audio/PDF), `null`
+/// bila belum ada thumbnail kecilnya (ikon format ditampilkan).
+#[tauri::command]
+async fn thumbnail_file(
+    state: State<'_, AppState>,
+    file_id: String,
+) -> Result<Option<String>, String> {
+    state
+        .core
+        .lock()
+        .await
+        .thumbnail_file(file_id)
+        .await
+        .map_err(err)
+}
+
+/// Simpan thumbnail kecil untuk berkas lama (backfill dari
+/// frontend sesudah gambarnya termuat sekali), terenkripsi di
+/// channel agar berikutnya thumbnail cepat.
+#[tauri::command]
+async fn store_thumbnail(
+    state: State<'_, AppState>,
+    file_id: String,
+    data_base64: String,
+) -> Result<(), String> {
+    state
+        .core
+        .lock()
+        .await
+        .store_thumbnail(file_id, data_base64)
+        .await
+        .map_err(err)
+}
+
+/// Buat thumbnail berkas lama otomatis (video/audio/PDF/gambar
+/// besar belum ber-thumbnail) tanpa pengguna membuka pratinjau:
+/// unduh aslinya ke salinan sementara, buat thumbnail kecil lewat
+/// plugin Android, simpan terenkripsi di channel, hapus salinan.
+/// `false` bila tidak layak / thumbnail tidak bisa dibuat (mis.
+/// audio tanpa sampul): frontend menampilkan ikon format.
+/// Frontend mengantrenya satu-satu dan menghormati FLOOD_WAIT.
+#[tauri::command]
+async fn backfill_thumbnail(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    file_id: String,
+) -> Result<bool, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (&app, &state, &file_id);
+        return Ok(false);
+    }
+    #[cfg(target_os = "android")]
+    {
+        let source = {
+            let mut core = state.core.lock().await;
+            core.thumbnail_source_file(file_id.clone())
+                .await
+                .map_err(err)?
+        };
+        let Some(source) = source else {
+            return Ok(false);
+        };
+        let source_path = std::path::PathBuf::from(&source);
+        let thumb_file = make_thumbnail(&app, &source_path).await;
+        let result = match &thumb_file {
+            Some(thumb_path) => match std::fs::read(thumb_path) {
+                Ok(bytes) => {
+                    let mut core = state.core.lock().await;
+                    core.store_thumbnail_bytes(file_id, bytes)
+                        .await
+                        .map(|()| true)
+                        .map_err(err)
+                }
+                Err(_) => Ok(false),
+            },
+            None => Ok(false),
+        };
+        if let Some(thumb_path) = &thumb_file {
+            remove_copied_cache(thumb_path);
+        }
+        let _ = std::fs::remove_file(&source_path);
+        if let Some(dir) = source_path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        result
+    }
+}
+
+/// Hapus salinan preview sementara (preview ditutup di UI).
+#[tauri::command]
+async fn clear_previews(state: State<'_, AppState>) -> Result<(), String> {
+    state.core.lock().await.clear_previews().await.map_err(err)
 }
 
 /// Hapus file/folder berdasarkan id.
@@ -259,6 +689,121 @@ async fn remove_account(
         .map_err(err)
 }
 
+/// Ganti label lokal akun di registry perangkat ini.
+/// Kontrak: `rename_account {accountId, label}` -> `AccountsState`.
+#[tauri::command]
+async fn rename_account(
+    state: State<'_, AppState>,
+    account_id: String,
+    label: String,
+) -> Result<AccountsState, String> {
+    state
+        .core
+        .lock()
+        .await
+        .rename_account(account_id, label)
+        .await
+        .map_err(err)
+}
+
+// ---------------------------------------------------------------------------
+// Profil Telegram akun aktif
+// ---------------------------------------------------------------------------
+
+/// Profil Telegram akun aktif.
+/// Kontrak: `get_profile {}` -> `{firstName,lastName,username,bio,phone}`.
+#[tauri::command]
+async fn get_profile(state: State<'_, AppState>) -> Result<UserProfile, String> {
+    state.core.lock().await.get_profile().await.map_err(err)
+}
+
+/// Ubah nama + bio khusus di Private saja (lokal HP, akun Telegram
+/// tidak diubah); hasil profil tampilan terbaru.
+/// Kontrak: `update_profile {firstName,lastName,bio}` -> profil.
+#[tauri::command]
+async fn update_profile(
+    state: State<'_, AppState>,
+    first_name: String,
+    last_name: String,
+    bio: String,
+) -> Result<UserProfile, String> {
+    state
+        .core
+        .lock()
+        .await
+        .update_profile(first_name, last_name, bio)
+        .await
+        .map_err(err)
+}
+
+/// Pasang foto akun khusus di Private saja (lokal HP, foto profil
+/// Telegram tidak diubah).
+/// Kontrak: `set_profile_photo {path}` -> `()`.
+/// Path dari dialog di Android bisa `content://`: disalin dulu ke
+/// cache lewat plugin yang sama dengan unggah berkas, salinannya
+/// dihapus sesudah selesai/gagal. Di luar Android `content://`
+/// ditolak core dengan pesan jelas.
+#[tauri::command]
+async fn set_profile_photo(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    if path.starts_with("content://") {
+        let cache_file = copy_content_to_cache(&app, &path).await?;
+        let result = state
+            .core
+            .lock()
+            .await
+            .set_profile_photo(cache_file.to_string_lossy().into_owned())
+            .await
+            .map_err(err);
+        remove_copied_cache(&cache_file);
+        return result;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = &app;
+    state
+        .core
+        .lock()
+        .await
+        .set_profile_photo(path)
+        .await
+        .map_err(err)
+}
+
+/// Hapus kustomisasi lokal Private: nama/bio/foto kembali
+/// mengikuti akun Telegram.
+#[tauri::command]
+async fn clear_local_profile(state: State<'_, AppState>) -> Result<UserProfile, String> {
+    state
+        .core
+        .lock()
+        .await
+        .clear_local_profile()
+        .await
+        .map_err(err)
+}
+
+/// Reset brankas: hapus header + manifest lama di channel, buat
+/// brankas baru dengan passphrase baru. Konfirmasi ketik `RESET`
+/// divalidasi di core; berkas lama tidak bisa dibuka lagi.
+#[tauri::command]
+async fn reset_vault(
+    state: State<'_, AppState>,
+    confirmation: String,
+    new_passphrase: String,
+) -> Result<(), String> {
+    state
+        .core
+        .lock()
+        .await
+        .reset_vault(confirmation, new_passphrase)
+        .await
+        .map_err(err)
+}
+
 /// Kunci vault: buang passphrase + master key dari memori core.
 /// Sesi Telegram tetap hidup, buka lagi cukup passphrase.
 #[tauri::command]
@@ -272,7 +817,12 @@ async fn lock_vault(state: State<'_, AppState>) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder
+        .plugin(content_copy_plugin())
+        .plugin(secure_passphrase_plugin());
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
@@ -298,13 +848,28 @@ pub fn run() {
             create_folder,
             upload_file,
             download_file,
+            preview_file,
+            thumbnail_file,
+            store_thumbnail,
+            backfill_thumbnail,
+            clear_previews,
             delete_file,
             set_passphrase,
+            passphrase_remember_status,
+            passphrase_remember_store,
+            passphrase_remember_unlock,
+            passphrase_remember_clear,
+            reset_vault,
             lock_vault,
             list_accounts,
             add_account,
             switch_account,
             remove_account,
+            rename_account,
+            get_profile,
+            update_profile,
+            set_profile_photo,
+            clear_local_profile,
         ])
         .run(tauri::generate_context!())
         .expect("gagal menjalankan aplikasi Private");

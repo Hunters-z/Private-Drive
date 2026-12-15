@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import incognitoIcon from './assets/incognito.png';
 
@@ -14,16 +14,36 @@ import incognitoIcon from './assets/incognito.png';
  *   login_code        { code: string }     -> LoginStep
  *   login_2fa         { password: string } -> LoginStep
  *   set_passphrase    { passphrase: string }  (buka/buat vault channel "Private")
+ *   passphrase_remember_status { accountId } -> { available, stored }
+ *   passphrase_remember_store  { accountId, passphrase } (Keystore+sidik jari/PIN)
+ *   passphrase_remember_unlock { accountId } -> passphrase tersimpan
+ *   passphrase_remember_clear  { accountId } (matikan ingat passphrase)
+ *   reset_vault       { confirmation, newPassphrase } (konfirmasi ketik RESET)
  *   lock_vault        {}
  *   list_files        { folderId: string | null } -> FileEntry[] (isi 1 folder)
  *   create_folder     { name: string, parentId: string | null } -> FileEntry
- *   upload_file       { localPath: string, folderId: string | null } -> FileEntry
+ *   upload_file       { localPath, folderId, onProgress: Channel } -> FileEntry
+ *                     onProgress menerima { doneBytes, totalBytes, percent }
+ *                     berkala selama unggah berjalan
  *   download_file     { fileId: string, destPath: string } -> string (path akhir)
+ *   preview_file      { fileId: string } -> { path, name, mime, kind, size }
+ *   thumbnail_file    { fileId: string } -> string | null (path thumbnail gambar;
+ *                     jalur cepat thumbnail kecil terenkripsi di channel)
+ *   store_thumbnail   { fileId, dataBase64 } (backfill thumbnail berkas lama)
+ *   backfill_thumbnail { fileId } -> bool (buat thumbnail berkas lama otomatis)
+ *   clear_previews    {} (hapus salinan preview sementara)
  *   delete_file       { fileId: string }
  *   list_accounts     {} -> { accounts: AccountInfo[], activeId }
  *   add_account       { label: string | null } -> AccountsState (akun baru aktif)
  *   switch_account    { accountId: string } -> AccountsState
  *   remove_account    { accountId: string } -> AccountsState (data lokal saja)
+ *   get_profile       {} -> { firstName, lastName, username, bio, phone,
+ *                              photoPath, localOverride }
+ *   update_profile    { firstName, lastName, bio } -> profil tampilan
+ *                     (KHUSUS Private, lokal HP; Telegram tidak diubah)
+ *   set_profile_photo { path: string } -> () (foto lokal Private saja)
+ *   clear_local_profile {} -> profil (kembali mengikuti Telegram)
+ *   rename_account    { accountId: string, label: string } -> AccountsState
  * AccountInfo: { id, label, phone, active, hasCredentials }
  * Tiap akun terpisah: kredensial, sesi, channel privat, manifest,
  * indeks lokal, dan passphrase-nya sendiri.
@@ -31,17 +51,32 @@ import incognitoIcon from './assets/incognito.png';
  *          | { step: 'password_required', hint?: string | null }
  *          | { step: 'done' }
  * FileEntry: { id, name, folderId, kind: 'file'|'folder', isFolder, size,
- *              mime, createdAt, modifiedAt (detik Unix), encrypted }
+ *              mime, createdAt, modifiedAt (detik Unix), encrypted, hasThumbnail }
  *
  * Unggah/unduh memakai dialog file Tauri untuk memilih path; isi berkas
- * tidak pernah melewati frontend sebagai byte array. Backend belum
- * mengirim event progres, jadi status transfer tampil tak-tentu
- * (berjalan -> selesai/gagal), bukan persen karangan.
+ * tidak pernah melewati frontend sebagai byte array. Progres unggah
+ * nyata dikirim backend lewat Channel (persen + MB terunggah dari
+ * total) selama unggah berjalan.
+ *
+ * Profil akun: awalnya nama/bio/foto disinkronkan dari Telegram.
+ * Diubah di Pengaturan hanya mengubah tampilan khusus Private di HP
+ * ini; akun Telegram tidak pernah diubah dari aplikasi ini.
  *
  * Bila backend Tauri tidak terdeteksi (mis. dibuka di browser biasa),
  * aplikasi berjalan dalam mode demo lokal yang diberi label jelas:
  * data contoh hanya di memori dan tidak ada koneksi ke Telegram.
  * api_hash dan passphrase tidak pernah disimpan di localStorage.
+ * Opsi ingat passphrase (bila pengguna mengaktifkannya) menyimpan
+ * passphrase terenkripsi Android Keystore yang hanya bisa dibuka
+ * sidik jari/PIN layar, dan bisa dimatikan di Pengaturan.
+ *
+ * Tombol kembali Android: selama ada lapisan yang bisa dimunduri
+ * (preview, modal, tab selain Berkas, di dalam folder, dll) frontend
+ * menaruh satu entri history penjaga. Back bawaan WebView Tauri
+ * memunduri history itu (popstate) dan frontend menutup/mundur satu
+ * langkah; di beranda root tidak ada penjaga, jadi back berperilaku
+ * bawaan (keluar aplikasi). Di browser demo perilakunya sama lewat
+ * tombol back browser.
  */
 
 const isTauri =
@@ -49,7 +84,42 @@ const isTauri =
 
 async function callBackend(command, args = {}) {
   if (!isTauri) throw new Error('Backend Tauri tidak terdeteksi.');
-  return invoke(command, args);
+  try {
+    return await invoke(command, args);
+  } catch (err) {
+    throw normalizeBackendError(err);
+  }
+}
+
+// Backend menandai FLOOD_WAIT sebagai "FLOOD_WAIT:<detik>: <pesan
+// Indonesia>". Awalan mesinnya dibuang dari tampilan, detiknya
+// disimpan di error agar UI bisa hitung mundur dan menonaktifkan
+// Coba lagi selama Telegram membatasi permintaan.
+function normalizeBackendError(err) {
+  const raw = String(err?.message || err || 'Terjadi kesalahan.');
+  const match = raw.match(/FLOOD_WAIT:(\d+):\s*/);
+  if (!match) return err instanceof Error ? err : new Error(raw);
+  const error = new Error(raw.replace(match[0], ''));
+  error.floodWaitSeconds = Number(match[1]);
+  return error;
+}
+
+function floodWaitSecondsOf(err) {
+  if (Number.isFinite(err?.floodWaitSeconds)) return err.floodWaitSeconds;
+  const match = String(err?.message || err || '').match(
+    /FLOOD_WAIT(?::|_)(\d+)|tunggu (\d+) detik/i,
+  );
+  const secs = Number(match?.[1] || match?.[2]);
+  return Number.isFinite(secs) && secs > 0 ? secs : null;
+}
+
+function formatCountdown(totalSeconds) {
+  const secs = Math.max(0, Math.ceil(totalSeconds));
+  const minutes = Math.floor(secs / 60);
+  const rest = secs % 60;
+  return minutes > 0
+    ? `${minutes} menit ${String(rest).padStart(2, '0')} detik`
+    : `${rest} detik`;
 }
 
 function formatBytes(bytes) {
@@ -111,6 +181,12 @@ const FORMAT_FILTERS = [
   { id: 'app', label: 'Aplikasi', icon: 'app', tone: 'app' },
 ];
 
+// Berkas yang bisa dilihat/diputar di dalam aplikasi.
+function previewKind(file) {
+  const tone = fileKind(file?.name).tone;
+  return ['image', 'audio', 'video'].includes(tone) ? tone : null;
+}
+
 function matchesFormat(file, format) {
   if (format === 'semua') return true;
   const tone = fileKind(file.name).tone;
@@ -156,9 +232,23 @@ const ICON_PATHS = {
   sort: 'M7 5v14m0 0-3-3m3 3 3-3M17 19V5m0 0 3 3m-3-3-3 3',
   sun: 'M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4',
   moon: 'M20 13.5A8.5 8.5 0 1 1 10.5 4a7 7 0 0 0 9.5 9.5z',
+  bell: 'M6 16v-5a6 6 0 1 1 12 0v5l1.5 3h-15L6 16zM10 21a2.2 2.2 0 0 0 4 0',
+  minus: 'M5 12h14',
+  edit: 'M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5L17 3z',
+  camera: 'M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1zM12 16a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z',
 };
 
 function Icon({ name, size = 18 }) {
+  if (name === 'dots') {
+    // Titik tiga terisi penuh agar jelas terlihat (garis .01 terlalu kecil).
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+        <circle cx="12" cy="5.5" r="1.35" />
+        <circle cx="12" cy="12" r="1.35" />
+        <circle cx="12" cy="18.5" r="1.35" />
+      </svg>
+    );
+  }
   return (
     <svg
       width={size}
@@ -218,7 +308,10 @@ const DEMO_FILES = [
   { id: 'demo-6', name: 'presentasi-proyek.pptx', size: 5_204_992, modifiedAt: '2026-11-27T11:20:00', folderId: 'pekerjaan', encrypted: true },
   { id: 'demo-7', name: 'rekaman-rapat.m4a', size: 18_400_000, modifiedAt: '2026-11-25T16:02:00', folderId: 'pekerjaan', encrypted: true },
   { id: 'demo-8', name: 'kunci-pemulihan.txt', size: 412, modifiedAt: '2026-11-20T08:15:00', folderId: null, encrypted: true },
+  { id: 'demo-10', name: 'video-liburan.mp4', size: 48_200_000, modifiedAt: '2026-12-13T10:15:00', folderId: 'foto', encrypted: true },
   { id: 'demo-9', name: 'Private.apk', size: 30_103_039, modifiedAt: '2026-12-14T23:45:00', folderId: null, encrypted: true },
+  { id: 'demo-11', name: 'IMG_2483.jpg', size: 3_204_551, modifiedAt: '2026-12-12T18:46:00', folderId: 'foto', encrypted: true },
+  { id: 'demo-12', name: 'IMG_2484.jpg', size: 2_987_330, modifiedAt: '2026-12-12T18:47:00', folderId: 'foto', encrypted: true },
 ];
 
 const DEMO_ACCOUNTS = [
@@ -246,6 +339,7 @@ function normalizeFile(raw) {
     folderId: raw.folderId ?? null,
     kind: 'file',
     encrypted: raw.encrypted !== false,
+    hasThumbnail: raw.hasThumbnail === true,
   };
 }
 
@@ -258,14 +352,266 @@ function normalizeFolder(raw) {
   };
 }
 
+// Gambar contoh mode demo: SVG pemandangan berlabel demo, warna dan
+// posisi matahari beda per berkas agar geser antar gambar terlihat.
+// Ini bukan foto asli dan tidak pernah diklaim sebagai foto pengguna.
+function demoImageUrl(file) {
+  if (file?.demoUrl) return file.demoUrl;
+  const seedText = String(file?.id || file?.name || 'demo');
+  let seed = 0;
+  for (const char of seedText) seed = (seed * 31 + char.charCodeAt(0)) % 997;
+  const hue = (seed * 47) % 360;
+  const sunX = 180 + (seed % 5) * 130;
+  const sunY = 210 + (seed % 3) * 70;
+  const label = String(file?.name || 'gambar-contoh.jpg').replace(/[<>&"]/g, '');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1400" viewBox="0 0 900 1400">
+<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="hsl(${hue},62%,72%)"/><stop offset="1" stop-color="hsl(${(hue + 40) % 360},58%,88%)"/>
+</linearGradient></defs>
+<rect width="900" height="1400" fill="url(#sky)"/>
+<circle cx="${sunX}" cy="${sunY}" r="86" fill="hsl(${(hue + 48) % 360},92%,72%)"/>
+<path d="M0 1020 L220 720 L400 920 L580 650 L760 900 L900 760 L900 1400 L0 1400 Z" fill="hsl(${hue},38%,42%)"/>
+<path d="M0 1160 L200 940 L420 1120 L640 900 L900 1100 L900 1400 L0 1400 Z" fill="hsl(${hue},42%,30%)"/>
+<path d="M0 1400 L0 1240 Q240 1170 480 1230 T900 1220 L900 1400 Z" fill="hsl(${(hue + 90) % 360},36%,26%)"/>
+<rect x="36" y="36" width="330" height="58" rx="29" fill="rgba(10,14,24,.72)"/>
+<text x="64" y="74" font-family="sans-serif" font-size="30" font-weight="700" fill="#fff">CONTOH DEMO</text>
+<text x="40" y="1346" font-family="sans-serif" font-size="34" font-weight="600" fill="rgba(255,255,255,.92)">${label}</text>
+</svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
 function baseName(path) {
-  return String(path).split(/[\\/]/).filter(Boolean).pop() || String(path);
+  // URI content:// Android: tampilkan segmen terakhir ter-decode saja,
+  // bukan URI utuh yang meluber di pesan error / daftar transfer.
+  const raw = String(path).split(/[\\/]/).filter(Boolean).pop() || String(path);
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 let transferCounter = 0;
 function nextTransferId() {
   transferCounter += 1;
   return `transfer-${Date.now()}-${transferCounter}`;
+}
+
+// Cache thumbnail per berkas selama aplikasi terbuka; backend juga
+// men-cache salinan dekripsinya dan membuangnya saat brankas dikunci.
+const thumbnailCache = new Map();
+// Berkas lama yang thumbnail kecilnya sedang/sudah dibuat dari
+// gambar asli yang termuat sekali, agar tidak dibuat berulang.
+const thumbnailBackfillDone = new Set();
+// Cache pratinjau per berkas selama brankas terbuka: geser
+// bolak-balik antar gambar tidak mengunduh ulang (backend juga
+// men-cache salinannya), jadi tidak memicu FLOOD_WAIT.
+const previewCache = new Map();
+// Antrean thumbnail: satu request pada satu waktu + jeda antar
+// request. Sebelumnya semua thumbnail daftar menembak backend
+// bersamaan (plus backfill unggah per gambar lama) sampai
+// Telegram membalas FLOOD_WAIT dan thumbnail/pratinjau gagal.
+let thumbnailQueue = Promise.resolve();
+const thumbnailInFlight = new Map();
+let thumbnailCooldownUntil = 0;
+
+function clearMediaCaches() {
+  thumbnailCache.clear();
+  thumbnailBackfillDone.clear();
+  thumbnailInFlight.clear();
+  previewCache.clear();
+  thumbnailCooldownUntil = 0;
+}
+
+function enqueueThumbnail(task, delayMs = 400) {
+  const run = thumbnailQueue.then(async () => {
+    const waitMs = thumbnailCooldownUntil - Date.now();
+    if (waitMs > 0) {
+      const error = new Error(
+        `Telegram membatasi permintaan. Tunggu ${Math.ceil(waitMs / 1000)} detik lalu coba lagi.`,
+      );
+      error.floodWaitSeconds = Math.ceil(waitMs / 1000);
+      throw error;
+    }
+    try {
+      return await task();
+    } catch (err) {
+      const secs = floodWaitSecondsOf(err);
+      if (secs) thumbnailCooldownUntil = Date.now() + secs * 1000;
+      throw err;
+    } finally {
+      // Jeda antar request thumbnail agar tidak terlihat seperti
+      // banjir permintaan ke Telegram.
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  });
+  // Antrean tetap jalan walau satu thumbnail gagal.
+  thumbnailQueue = run.catch(() => {});
+  return run;
+}
+
+function requestThumbnail(entry) {
+  if (thumbnailCache.has(entry.id)) {
+    return Promise.resolve(thumbnailCache.get(entry.id));
+  }
+  if (!thumbnailInFlight.has(entry.id)) {
+    const promise = enqueueThumbnail(async () => {
+      const path = await callBackend('thumbnail_file', { fileId: entry.id });
+      if (path) return path;
+      // Berkas lama (video/audio/PDF/gambar besar) belum punya
+      // thumbnail kecil: buat otomatis sekarang juga dalam antrean
+      // yang sama, tanpa harus membuka pratinjau dulu. Satu per
+      // satu + cooldown FLOOD_WAIT di enqueueThumbnail tetap
+      // berlaku, jadi tidak membanjiri Telegram.
+      if (entry.hasThumbnail || thumbnailBackfillDone.has(entry.id)) return null;
+      const made = await callBackend('backfill_thumbnail', { fileId: entry.id });
+      // Berhasil dibuat atau memang tidak bisa (mis. audio tanpa
+      // sampul): jangan dicoba berulang tiap daftar dirender.
+      // FLOOD_WAIT melempar error sebelum baris ini, jadi berkas
+      // tetap dicoba lagi sesudah masa tunggu lewat.
+      thumbnailBackfillDone.add(entry.id);
+      if (!made) return null;
+      return callBackend('thumbnail_file', { fileId: entry.id });
+    }, 1200)
+      .then((path) => {
+        if (!path) return null;
+        const url = convertFileSrc(path);
+        thumbnailCache.set(entry.id, url);
+        return url;
+      })
+      .finally(() => thumbnailInFlight.delete(entry.id));
+    thumbnailInFlight.set(entry.id, promise);
+  }
+  return thumbnailInFlight.get(entry.id);
+}
+
+function backfillThumbnail(entry, img) {
+  if (entry.hasThumbnail || thumbnailBackfillDone.has(entry.id)) return;
+  thumbnailBackfillDone.add(entry.id);
+  try {
+    const srcW = img.naturalWidth || img.videoWidth || 0;
+    const srcH = img.naturalHeight || img.videoHeight || 0;
+    const longest = Math.max(srcW, srcH);
+    if (!longest) return;
+    const scale = Math.min(1, 320 / longest);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(srcW * scale));
+    canvas.height = Math.max(1, Math.round(srcH * scale));
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        blob
+          .arrayBuffer()
+          .then((buffer) => {
+            let binary = '';
+            const bytes = new Uint8Array(buffer);
+            for (let i = 0; i < bytes.length; i += 0x8000) {
+              binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+            }
+            // Backfill = unggah + revisi manifest: antre + jeda
+            // panjang, dan tidak jalan selama cooldown FLOOD_WAIT.
+            return enqueueThumbnail(
+              () =>
+                callBackend('store_thumbnail', {
+                  fileId: entry.id,
+                  dataBase64: window.btoa(binary),
+                }),
+              2500,
+            );
+          })
+          .catch(() => {
+            // Backfill gagal: thumbnail berikutnya tetap jalur lama.
+          });
+      },
+      'image/jpeg',
+      0.7,
+    );
+  } catch {
+    // Canvas tidak bisa membaca gambar ini: lewati backfill.
+  }
+}
+
+// Ikon berkas; khusus gambar menampilkan thumbnail gambarnya di
+// daftar/kisi agar terlihat tanpa harus dibuka dulu. Selama
+// thumbnail dimuat / gagal / bukan gambar: ikon format biasa.
+function FileThumb({ entry, large = false, demo = false }) {
+  const kind = fileKind(entry.name);
+  const isImage = kind.tone === 'image';
+  // Video (frame), audio (sampul tertanam), dan PDF (halaman pertama)
+  // juga punya thumbnail kecil terenkripsi sejak unggah; berkas lain
+  // memakai ikon format + label ekstensi.
+  const wantsThumb = ['image', 'video', 'audio', 'pdf'].includes(kind.tone);
+  const [url, setUrl] = useState(() =>
+    wantsThumb ? thumbnailCache.get(entry.id) || null : null,
+  );
+  // Thumbnail sempat hilang: berkas cache bisa terhapus (kunci
+  // brankas / ganti akun) sementara URL lama masih di cache.
+  // onError membuang cache dan memicu muat ulang, bukan menyerah
+  // jadi ikon sampai aplikasi dibuka lagi.
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!wantsThumb || url) return undefined;
+    if (demo) {
+      const demoUrl = demoImageUrl(entry);
+      thumbnailCache.set(entry.id, demoUrl);
+      setUrl(demoUrl);
+      return undefined;
+    }
+    let cancelled = false;
+    let timer = null;
+    requestThumbnail(entry)
+      .then((thumbUrl) => {
+        if (cancelled || !thumbUrl) return;
+        setUrl(thumbUrl);
+      })
+      .catch((err) => {
+        // Thumbnail gagal: ikon gambar biasa tetap tampil. Bila
+        // FLOOD_WAIT, coba lagi hanya sesudah masa tunggu lewat
+        // (bukan retry agresif yang memperpanjang batas).
+        const secs = floodWaitSecondsOf(err);
+        if (!cancelled && secs && retry < 2) {
+          timer = window.setTimeout(
+            () => setRetry((value) => value + 1),
+            secs * 1000 + 1000,
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entry.id, wantsThumb, demo, retry, entry.hasThumbnail]);
+  if (wantsThumb && url) {
+    return (
+      <span className={`entry-icon ${kind.tone} thumb${large ? ' large' : ''}`}>
+        <img
+          className="thumb-img"
+          src={url}
+          alt=""
+          loading="lazy"
+          onLoad={(event) => {
+            if (!demo && isImage) backfillThumbnail(entry, event.currentTarget);
+          }}
+          onError={() => {
+            thumbnailCache.delete(entry.id);
+            setUrl(null);
+            if (retry < 1) {
+              window.setTimeout(() => setRetry((value) => value + 1), 2500);
+            }
+          }}
+        />
+        {kind.tone === 'video' ? <span className="thumb-play" aria-hidden="true" /> : null}
+      </span>
+    );
+  }
+  return (
+    <span className={`entry-icon ${kind.tone}${large ? ' large' : ''}`}>
+      <Icon name={kind.icon} size={large ? 30 : 22} />
+      <small>{extensionOf(entry.name)}</small>
+    </span>
+  );
 }
 
 export default function App() {
@@ -276,6 +622,31 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  // Pusat notifikasi: riwayat pemberitahuan (folder dibuat, berkas
+  // terhapus, dll) dengan status dibaca. Toast hanya tampil sekali
+  // sebentar; riwayatnya tinggal di sini, bukan nempel di layar.
+  const [notifications, setNotifications] = useState(() => {
+    try {
+      const raw = window.localStorage.getItem('private-notifications');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.slice(0, 50) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [preview, setPreview] = useState(null); // { file, kind, url, loading, error, siblings, index }
+  // Zoom/pan preview gambar layar penuh + geseran swipe saat skala 1.
+  const [previewZoom, setPreviewZoom] = useState(1);
+  const [previewPan, setPreviewPan] = useState({ x: 0, y: 0 });
+  const [previewSwipeX, setPreviewSwipeX] = useState(0);
+  // Detik berjalan untuk hitung mundur FLOOD_WAIT pratinjau.
+  const [previewNow, setPreviewNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!preview?.retryAt || preview.retryAt <= Date.now()) return undefined;
+    const timer = setInterval(() => setPreviewNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [preview?.retryAt]);
 
   const [apiId, setApiId] = useState('');
   const [apiHash, setApiHash] = useState('');
@@ -291,11 +662,59 @@ export default function App() {
   const [passphrase, setPassphrase] = useState('');
   const [passphraseConfirm, setPassphraseConfirm] = useState('');
   const [showPassphrase, setShowPassphrase] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetPassphrase, setResetPassphrase] = useState('');
+  const [resetPassphraseConfirm, setResetPassphraseConfirm] = useState('');
+  const [resetConfirmation, setResetConfirmation] = useState('');
+  // Opsi ingat passphrase terenkripsi di HP ini (Keystore + sidik
+  // jari/PIN), bisa dimatikan di Pengaturan.
+  const [rememberChecked, setRememberChecked] = useState(false);
+  const [rememberStatus, setRememberStatus] = useState({
+    available: false,
+    stored: false,
+  });
+  const [rememberInput, setRememberInput] = useState('');
+  const rememberAutoTriedRef = useRef(false);
+  const demoRememberRef = useRef({});
 
   const [folders, setFolders] = useState(demo ? DEMO_FOLDERS : []);
   const [files, setFiles] = useState(demo ? DEMO_FILES : []);
   const [activeFolder, setActiveFolder] = useState('all');
-  const [view, setView] = useState('list');
+  // Kisi Folder dan Berkas terbaru terpisah: mengubah satu tidak
+  // mengubah yang lain. Kunci lama 'private-view' jadi nilai awal
+  // keduanya agar pilihan sebelumnya tidak hilang.
+  function initialView(key) {
+    try {
+      const saved =
+        window.localStorage.getItem(key) ||
+        window.localStorage.getItem('private-view');
+      return saved === 'grid' ? 'grid' : 'list';
+    } catch {
+      return 'list';
+    }
+  }
+  const [folderView, setFolderViewState] = useState(() =>
+    initialView('private-folder-view'),
+  );
+  const [fileView, setFileViewState] = useState(() =>
+    initialView('private-file-view'),
+  );
+  function setFolderView(next) {
+    setFolderViewState(next);
+    try {
+      window.localStorage.setItem('private-folder-view', next);
+    } catch {
+      // Pilihan tampilan gagal disimpan: tetap berlaku sesi ini.
+    }
+  }
+  function setFileView(next) {
+    setFileViewState(next);
+    try {
+      window.localStorage.setItem('private-file-view', next);
+    } catch {
+      // Pilihan tampilan gagal disimpan: tetap berlaku sesi ini.
+    }
+  }
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState('date');
   const [transfers, setTransfers] = useState(
@@ -318,6 +737,48 @@ export default function App() {
   const [accounts, setAccounts] = useState(demo ? DEMO_ACCOUNTS : []);
   const [activeAccountId, setActiveAccountId] = useState(demo ? 'demo-akun-1' : null);
   const [accountToRemove, setAccountToRemove] = useState(null);
+  // Tambah akun yang belum selesai: { newId, previousId }. Selama
+  // ini terisi, layar setup/login/passphrase menampilkan tombol
+  // batal agar tidak stuck di penambahan API.
+  const [pendingAdd, setPendingAdd] = useState(null);
+  // Kustomisasi akun aktif: profil Telegram (nama/bio/foto) + label
+  // akun lokal. profile = data terakhir dari backend/contoh demo,
+  // profileForm = yang sedang diketik pengguna.
+  const [profile, setProfile] = useState(null);
+  const [profileForm, setProfileForm] = useState({
+    label: '',
+    firstName: '',
+    lastName: '',
+    bio: '',
+  });
+  const [profilePhotoUrl, setProfilePhotoUrl] = useState(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
+  // Field profil hanya tampil saat edit; selain itu ringkasan saja.
+  const [profileEditing, setProfileEditing] = useState(false);
+  const [profileError, setProfileError] = useState('');
+  const profileLoadedForRef = useRef(null);
+  const avatarLoadedForRef = useRef(null);
+  const profilePhotoInputRef = useRef(null);
+  // Profil contoh per akun demo (memori saja, tidak ke Telegram).
+  const demoProfilesRef = useRef({
+    'demo-akun-1': {
+      firstName: 'Contoh',
+      lastName: 'Pengguna',
+      username: 'contoh_pengguna',
+      bio: 'Bio contoh untuk mode demo.',
+      phone: '+62 ••• ••• 001',
+      photoUrl: null,
+    },
+    'demo-akun-2': {
+      firstName: 'Contoh',
+      lastName: 'Kedua',
+      username: 'contoh_kedua',
+      bio: 'Bio contoh akun kedua.',
+      phone: '+62 ••• ••• 002',
+      photoUrl: null,
+    },
+  });
   // Tema tampilan: 'system' ikut HP, atau paksa 'light' / 'dark'.
   // Hanya pilihan tema yang disimpan lokal, bukan data akun.
   const [theme, setTheme] = useState(() => {
@@ -338,6 +799,136 @@ export default function App() {
   const timersRef = useRef([]);
 
   useEffect(() => () => timersRef.current.forEach(clearInterval), []);
+
+  // ----- Tombol kembali (Android back / back browser demo) -----
+  // Satu entri history "penjaga" dipasang selama ada lapisan yang
+  // bisa dimunduri. Back bawaan WebView/browser memunduri entri itu
+  // dan memicu popstate; di sini kita mundur satu langkah masuk akal.
+  // Di beranda root tidak ada penjaga, jadi back keluar seperti biasa.
+  const backStateRef = useRef({});
+  backStateRef.current = {
+    screen,
+    tab,
+    preview: Boolean(preview),
+    modal,
+    notifOpen,
+    fabOpen,
+    formatMenuOpen,
+    menuId,
+    selectedCount: selectedIds.length,
+    resetOpen,
+    folderId: activeFolder === 'all' ? null : activeFolder,
+    searching: query.trim().length > 0,
+    category,
+    pendingAdd: Boolean(pendingAdd),
+  };
+  const historyGuardRef = useRef(false);
+  const suppressPopRef = useRef(false);
+
+  function isBackable(state) {
+    if (
+      state.preview ||
+      state.modal ||
+      state.notifOpen ||
+      state.fabOpen ||
+      state.formatMenuOpen ||
+      state.menuId ||
+      state.selectedCount > 0
+    ) {
+      return true;
+    }
+    if (state.screen === 'manager') {
+      return (
+        state.tab !== 'berkas' ||
+        Boolean(state.folderId) ||
+        state.searching ||
+        state.category !== 'semua'
+      );
+    }
+    if (state.screen === 'passphrase') return state.resetOpen || state.pendingAdd;
+    if (state.screen === 'setup') return state.pendingAdd;
+    return ['phone', 'otp', 'twofa'].includes(state.screen);
+  }
+
+  // Mundur satu langkah dari lapisan teratas. Hanya memakai setter
+  // (stabil) + state snapshot, jadi aman dipanggil dari listener
+  // popstate yang dipasang sekali.
+  function stepBack(state) {
+    if (state.preview) {
+      setPreview(null);
+      if (!demo) callBackend('clear_previews').catch(() => {});
+    } else if (state.notifOpen) {
+      setNotifOpen(false);
+    } else if (state.modal) {
+      setModal(null);
+      setFileToDelete(null);
+      setAccountToRemove(null);
+    } else if (state.fabOpen) {
+      setFabOpen(false);
+    } else if (state.formatMenuOpen) {
+      setFormatMenuOpen(false);
+    } else if (state.menuId) {
+      setMenuId(null);
+    } else if (state.selectedCount > 0) {
+      setSelectedIds([]);
+    } else if (state.screen === 'manager' && state.tab !== 'berkas') {
+      // Tab Pengaturan/Transfer: kembali ke tab Berkas.
+      setTab('berkas');
+    } else if (state.screen === 'manager' && state.folderId) {
+      // Di dalam folder: langsung ke beranda/root, bukan keluar app.
+      setActiveFolder('all');
+      setQuery('');
+      setSelectedIds([]);
+      setMenuId(null);
+    } else if (state.screen === 'manager' && state.searching) {
+      setQuery('');
+    } else if (state.screen === 'manager' && state.category !== 'semua') {
+      setCategory('semua');
+    } else if (state.screen === 'passphrase' && state.resetOpen) {
+      setResetOpen(false);
+    } else if (state.pendingAdd && ['setup', 'phone', 'otp', 'twofa', 'passphrase'].includes(state.screen)) {
+      // Tombol kembali HP saat tambah akun: batalkan penambahan.
+      handleCancelAddAccount();
+    } else if (state.screen === 'otp' || state.screen === 'twofa') {
+      setError('');
+      setScreen('phone');
+    } else if (state.screen === 'phone') {
+      setError('');
+      setScreen('setup');
+    }
+  }
+
+  // Pasang/lepas entri penjaga mengikuti state. Lapisan ditutup lewat
+  // tombol UI: entri penjaga ditarik dengan history.back() yang
+  // popstate-nya ditelan, supaya back berikutnya tidak terbuang.
+  useEffect(() => {
+    const backable = isBackable(backStateRef.current);
+    if (backable && !historyGuardRef.current) {
+      window.history.pushState({ privateBackGuard: true }, '');
+      historyGuardRef.current = true;
+    } else if (!backable && historyGuardRef.current) {
+      historyGuardRef.current = false;
+      if (window.history.state?.privateBackGuard) {
+        suppressPopRef.current = true;
+        window.history.back();
+      }
+    }
+  });
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (suppressPopRef.current) {
+        suppressPopRef.current = false;
+        return;
+      }
+      if (!historyGuardRef.current) return; // bukan entri penjaga kita
+      historyGuardRef.current = false;
+      stepBack(backStateRef.current);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Tema yang benar-benar tampil (system sudah diterjemahkan), untuk
   // ikon matahari/bulan di header.
@@ -363,10 +954,77 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'private-notifications',
+        JSON.stringify(notifications.slice(0, 50)),
+      );
+    } catch {
+      // Penyimpanan lokal tidak tersedia: riwayat sesi ini saja.
+    }
+  }, [notifications]);
+
+  // Toast pemberitahuan tampil sekali lalu hilang sendiri; yang
+  // permanen adalah entri di pusat notifikasi.
+  useEffect(() => {
+    if (!notice) return undefined;
+    const timer = setTimeout(() => setNotice(''), 3500);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
     if (screen !== 'otp' || resendIn <= 0) return undefined;
     const timer = setTimeout(() => setResendIn((value) => value - 1), 1000);
     return () => clearTimeout(timer);
   }, [screen, resendIn]);
+
+  // Pindah layar/tab/folder selalu mulai dari atas, seperti aplikasi HP.
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [screen, tab, activeFolder]);
+
+  // Muat profil akun aktif sekali tiap masuk tab Pengaturan (atau
+  // ganti akun). Ketikan pengguna tidak memicu muat ulang.
+  useEffect(() => {
+    if (screen !== 'manager' || tab !== 'pengaturan') {
+      profileLoadedForRef.current = null;
+      return;
+    }
+    const key = activeAccountId || 'tanpa-akun';
+    if (profileLoadedForRef.current === key) return;
+    profileLoadedForRef.current = key;
+    loadProfile();
+    refreshRememberStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen, tab, activeAccountId]);
+
+  // Avatar beranda mengikuti foto akun Telegram: muat profil
+  // sekali tiap masuk manajer per akun (bukan hanya di Pengaturan).
+  useEffect(() => {
+    if (screen !== 'manager') {
+      avatarLoadedForRef.current = null;
+      return;
+    }
+    const key = activeAccountId || 'tanpa-akun';
+    if (avatarLoadedForRef.current === key) return;
+    avatarLoadedForRef.current = key;
+    loadProfile();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen, activeAccountId]);
+
+  // Keyboard untuk preview layar penuh (desktop/demo): Esc tutup,
+  // panah geser gambar. Zoom hanya lewat cubit (pinch).
+  useEffect(() => {
+    if (!preview) return undefined;
+    const onKey = (event) => {
+      if (event.key === 'Escape') closePreview();
+      else if (event.key === 'ArrowRight') previewSibling(1);
+      else if (event.key === 'ArrowLeft') previewSibling(-1);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preview]);
 
   // Saat aplikasi dibuka lagi: lompat ke layar yang benar berdasarkan
   // state backend (kredensial/sesi/vault), tanpa ketik ulang api_hash.
@@ -404,8 +1062,38 @@ export default function App() {
     setBusy(false);
   }
 
+  // Pemberitahuan: toast sebentar + entri riwayat belum dibaca di
+  // pusat notifikasi. Semua setNotice pemberitahuan lewat sini.
+  function showNotice(message) {
+    setNotice(message);
+    setNotifications((current) =>
+      [
+        {
+          id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          text: message,
+          at: Date.now(),
+          read: false,
+        },
+        ...current,
+      ].slice(0, 50),
+    );
+  }
+
+  const unreadCount = notifications.filter((item) => !item.read).length;
+
+  function markNotificationRead(id) {
+    setNotifications((current) =>
+      current.map((item) => (item.id === id ? { ...item, read: true } : item)),
+    );
+  }
+
+  function markAllNotificationsRead() {
+    setNotifications((current) => current.map((item) => ({ ...item, read: true })));
+  }
+
   function goTo(next) {
     setError('');
+    if (next === 'manager') setPendingAdd(null);
     setScreen(next);
   }
 
@@ -489,7 +1177,7 @@ export default function App() {
     setError('');
     try {
       await requestCode();
-      setNotice('Kode baru sudah diminta. Cek aplikasi Telegram.');
+      showNotice('Kode baru sudah diminta. Cek aplikasi Telegram.');
     } catch (err) {
       setError(`${err?.message || err}`);
     } finally {
@@ -572,6 +1260,161 @@ export default function App() {
     setFiles(foundFiles);
   }
 
+  async function refreshRememberStatus() {
+    if (demo) {
+      setRememberStatus({
+        available: true,
+        stored: Boolean(activeAccountId && demoRememberRef.current[activeAccountId]),
+      });
+      return;
+    }
+    if (!activeAccountId) return;
+    try {
+      const status = await callBackend('passphrase_remember_status', {
+        accountId: activeAccountId,
+      });
+      if (status) setRememberStatus(status);
+    } catch {
+      setRememberStatus({ available: false, stored: false });
+    }
+  }
+
+  // Masuk layar passphrase: muat status ingat passphrase; bila sudah
+  // tersimpan, tawarkan sidik jari/PIN sekali otomatis agar tidak
+  // capek mengetik. Batal/gagal tetap bisa ketik seperti biasa.
+  useEffect(() => {
+    if (screen !== 'passphrase') {
+      rememberAutoTriedRef.current = false;
+      return undefined;
+    }
+    let cancelled = false;
+    (async () => {
+      if (demo) {
+        if (!cancelled) {
+          setRememberStatus({
+            available: true,
+            stored: Boolean(
+              activeAccountId && demoRememberRef.current[activeAccountId],
+            ),
+          });
+        }
+        return;
+      }
+      if (!activeAccountId) return;
+      try {
+        const status = await callBackend('passphrase_remember_status', {
+          accountId: activeAccountId,
+        });
+        if (cancelled || !status) return;
+        setRememberStatus(status);
+        if (
+          status.stored &&
+          passphraseMode === 'unlock' &&
+          !rememberAutoTriedRef.current
+        ) {
+          rememberAutoTriedRef.current = true;
+          await handleRememberUnlock();
+        }
+      } catch {
+        if (!cancelled) setRememberStatus({ available: false, stored: false });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen, activeAccountId, passphraseMode]);
+
+  async function handleRememberUnlock() {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      let saved;
+      if (demo) {
+        saved = demoRememberRef.current[activeAccountId];
+        if (!saved) throw new Error('Passphrase belum disimpan di HP ini.');
+      } else {
+        saved = await callBackend('passphrase_remember_unlock', {
+          accountId: activeAccountId,
+        });
+        await callBackend('set_passphrase', { passphrase: saved });
+        await loadLibrary();
+      }
+      setPassphrase('');
+      setPassphraseConfirm('');
+      setBusy(false);
+      goTo('manager');
+      setNotice('');
+    } catch (err) {
+      fail(`${err?.message || err}`);
+      refreshRememberStatus();
+    }
+  }
+
+  async function storeRememberedPassphrase(value) {
+    if (demo) {
+      demoRememberRef.current[activeAccountId] = value;
+      setRememberStatus({ available: true, stored: true });
+      return;
+    }
+    await callBackend('passphrase_remember_store', {
+      accountId: activeAccountId,
+      passphrase: value,
+    });
+    setRememberStatus({ available: true, stored: true });
+  }
+
+  async function handleRememberToggle() {
+    if (rememberStatus.stored) {
+      setBusy(true);
+      try {
+        if (demo) {
+          delete demoRememberRef.current[activeAccountId];
+        } else {
+          await callBackend('passphrase_remember_clear', {
+            accountId: activeAccountId,
+          });
+        }
+        setRememberStatus((current) => ({ ...current, stored: false }));
+        setRememberChecked(false);
+        showNotice('Ingat passphrase dimatikan. Passphrase tersimpan dihapus dari HP ini.');
+      } catch (err) {
+        setError(`Gagal mematikan ingat passphrase: ${err?.message || err}`);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    setRememberInput('');
+    setModal('remember-passphrase');
+  }
+
+  async function handleRememberEnable(event) {
+    event.preventDefault();
+    if (rememberInput.length < 8) {
+      setError('Passphrase minimal 8 karakter.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      if (!demo) {
+        // Verifikasi dulu passphrase ini memang yang membuka
+        // brankas yang sedang terbuka, baru simpan terenkripsi.
+        await callBackend('set_passphrase', { passphrase: rememberInput });
+      }
+      await storeRememberedPassphrase(rememberInput);
+      setRememberInput('');
+      setModal(null);
+      showNotice('Passphrase tersimpan terenkripsi di HP ini. Buka berikutnya cukup sidik jari/PIN.');
+    } catch (err) {
+      setError(`Gagal mengaktifkan ingat passphrase: ${err?.message || err}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handlePassphrase(event) {
     event.preventDefault();
     if (passphrase.length < 8) {
@@ -589,6 +1432,15 @@ export default function App() {
         await callBackend('set_passphrase', { passphrase });
         await loadLibrary();
       }
+      if (rememberChecked && rememberStatus.available && !rememberStatus.stored) {
+        try {
+          await storeRememberedPassphrase(passphrase);
+        } catch (err) {
+          showNotice(
+            `Brankas terbuka, tapi ingat passphrase gagal diaktifkan: ${err?.message || err}`,
+          );
+        }
+      }
       setPassphrase('');
       setPassphraseConfirm('');
       setBusy(false);
@@ -599,14 +1451,60 @@ export default function App() {
     }
   }
 
-  async function handleLock() {
+  async function handleResetVault(event) {
+    event.preventDefault();
+    if (resetConfirmation.trim() !== 'RESET') {
+      setError('Reset dibatalkan: ketik RESET persis untuk mengonfirmasi.');
+      return;
+    }
+    if (resetPassphrase.trim().length < 8) {
+      setError('Passphrase baru minimal 8 karakter.');
+      return;
+    }
+    if (resetPassphrase !== resetPassphraseConfirm) {
+      setError('Konfirmasi passphrase baru tidak sama. Ketik ulang keduanya.');
+      return;
+    }
+    setBusy(true);
     setError('');
+    try {
+      if (!demo) {
+        await callBackend('reset_vault', {
+          confirmation: resetConfirmation.trim(),
+          newPassphrase: resetPassphrase,
+        });
+        await loadLibrary();
+      } else {
+        setFolders([]);
+        setFiles([]);
+      }
+      setPassphrase('');
+      setPassphraseConfirm('');
+      setResetPassphrase('');
+      setResetPassphraseConfirm('');
+      setResetConfirmation('');
+      setResetOpen(false);
+      setBusy(false);
+      goTo('manager');
+      showNotice('Brankas baru dibuat. Berkas lama tidak bisa dibuka lagi.');
+    } catch (err) {
+      fail(`Gagal reset brankas: ${err?.message || err}`);
+    }
+  }
+
+  async function handleLock() {
+    clearMediaCaches();
+    setPreview(null);
+    setNotifOpen(false);
+    setError('');
+    setNotice('');
     try {
       if (!demo) await callBackend('lock_vault');
     } catch (err) {
-      setNotice(`Backend belum mengunci brankas: ${err?.message || err}`);
+      showNotice(`Backend belum mengunci brankas: ${err?.message || err}`);
     }
     setPassphraseMode('unlock');
+    rememberAutoTriedRef.current = false;
     setTab('berkas');
     setSelectedIds([]);
     setMenuId(null);
@@ -624,6 +1522,20 @@ export default function App() {
     if (!state) return;
     setAccounts(state.accounts || []);
     setActiveAccountId(state.activeId || null);
+  }
+
+  // Buang tampilan profil akun sebelumnya (nama/foto/form/refs)
+  // agar sesudah hapus/ganti akun profil lama tidak terlihat
+  // masih ada. Profil akun aktif baru dimuat ulang oleh effect.
+  function clearProfileState() {
+    setProfile(null);
+    setProfileForm({ label: '', firstName: '', lastName: '', bio: '' });
+    setProfilePhotoUrl(null);
+    setProfileEditing(false);
+    setProfileError('');
+    setProfileLoading(false);
+    profileLoadedForRef.current = null;
+    avatarLoadedForRef.current = null;
   }
 
   const activeAccount =
@@ -670,6 +1582,7 @@ export default function App() {
   }
 
   async function handleAddAccount() {
+    const previousId = activeAccountId;
     setError('');
     setBusy(true);
     try {
@@ -678,18 +1591,23 @@ export default function App() {
         const n = accounts.length + 1;
         const id = `demo-akun-${Date.now()}`;
         demoDataRef.current[id] = { folders: [], files: [] };
+        demoProfilesRef.current[id] = {
+          firstName: '', lastName: '', username: null, bio: null, phone: null, photoUrl: null,
+        };
         setAccounts((current) => [
           ...current.map((a) => ({ ...a, active: false })),
           { id, label: `Akun contoh ${n}`, phone: null, active: true, hasCredentials: false },
         ]);
         setActiveAccountId(id);
+        setPendingAdd({ newId: id, previousId });
         loadDemoAccount(id);
-        setNotice('Akun contoh baru dibuat. Isi formulir apa saja yang valid untuk melihat alur login-nya.');
+        showNotice('Akun contoh baru dibuat. Isi formulir apa saja yang valid untuk melihat alur login-nya.');
         goTo('setup');
       } else {
         const state = await callBackend('add_account', { label: null });
         applyAccountsState(state);
-        setNotice('Akun baru dibuat. Masukkan kredensial API dan login untuk akun ini.');
+        setPendingAdd({ newId: state?.activeId || null, previousId });
+        showNotice('Akun baru dibuat. Masukkan kredensial API dan login untuk akun ini.');
         await routeForActiveAccount();
       }
     } catch (err) {
@@ -699,9 +1617,71 @@ export default function App() {
     }
   }
 
+  // Batal tambah akun: akun baru yang belum selesai dibuang dan
+  // kembali ke akun sebelumnya, tidak stuck di layar API/login.
+  async function handleCancelAddAccount() {
+    if (!pendingAdd || busy) return;
+    const { newId, previousId } = pendingAdd;
+    setPendingAdd(null);
+    setError('');
+    setBusy(true);
+    try {
+      clearMediaCaches();
+      if (demo) {
+        if (newId) delete demoDataRef.current[newId];
+        const remaining = accounts.filter((a) => a.id !== newId);
+        const back =
+          remaining.find((a) => a.id === previousId) || remaining[0];
+        if (back) {
+          setAccounts(
+            remaining.map((a) => ({ ...a, active: a.id === back.id })),
+          );
+          setActiveAccountId(back.id);
+          loadDemoAccount(back.id);
+        }
+        goTo('manager');
+        setTab('pengaturan');
+      } else {
+        if (newId) {
+          const state = await callBackend('remove_account', {
+            accountId: newId,
+          });
+          applyAccountsState(state);
+          if (previousId && state?.activeId !== previousId) {
+            const switched = await callBackend('switch_account', {
+              accountId: previousId,
+            });
+            applyAccountsState(switched);
+          }
+        }
+        await routeForActiveAccount();
+        setTab('pengaturan');
+      }
+      showNotice('Penambahan akun dibatalkan.');
+    } catch (err) {
+      setError(`Gagal membatalkan penambahan akun: ${err?.message || err}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const cancelAddButton = pendingAdd ? (
+    <button
+      type="button"
+      className="button button-ghost button-block"
+      onClick={handleCancelAddAccount}
+      disabled={busy}
+    >
+      Batal tambah akun
+    </button>
+  ) : null;
+
   async function handleSwitchAccount(account) {
     if (!account || account.id === activeAccountId || busy) return;
     setError('');
+    clearProfileState();
+    clearMediaCaches();
+    setPreview(null);
     setBusy(true);
     try {
       if (demo) {
@@ -711,12 +1691,12 @@ export default function App() {
         );
         setActiveAccountId(account.id);
         loadDemoAccount(account.id);
-        setNotice(`Sekarang memakai ${account.label} (contoh).`);
+        showNotice(`Sekarang memakai ${account.label} (contoh).`);
         goTo('manager');
       } else {
         const state = await callBackend('switch_account', { accountId: account.id });
         applyAccountsState(state);
-        setNotice(`Sekarang memakai ${account.label}. Isi passphrase akun ini.`);
+        showNotice(`Sekarang memakai ${account.label}. Isi passphrase akun ini.`);
         await routeForActiveAccount();
       }
     } catch (err) {
@@ -727,41 +1707,302 @@ export default function App() {
   }
 
   async function handleRemoveAccount() {
-    if (!accountToRemove) return;
+    if (!accountToRemove || busy) return;
     const target = accountToRemove;
+    const wasActive = target.id === activeAccountId;
     setBusy(true);
     setError('');
     try {
       if (demo) {
         saveDemoSnapshot();
         delete demoDataRef.current[target.id];
+        delete demoProfilesRef.current[target.id];
         let remaining = accounts.filter((a) => a.id !== target.id);
         if (remaining.length === 0) {
           const id = `demo-akun-${Date.now()}`;
           demoDataRef.current[id] = { folders: [], files: [] };
-          remaining = [{ id, label: 'Akun contoh 1', phone: null, active: true, hasCredentials: false }];
+          demoProfilesRef.current[id] = {
+            firstName: '', lastName: '', username: null, bio: null, phone: null, photoUrl: null,
+          };
+        demoProfilesRef.current[id] = {
+          firstName: '', lastName: '', username: null, bio: null, phone: null, photoUrl: null,
+        };
+          remaining = [{ id, label: 'Akun contoh baru', phone: null, active: true, hasCredentials: false }];
         }
         const nextActive =
-          target.id === activeAccountId ? remaining[0] : remaining.find((a) => a.active) || remaining[0];
+          wasActive ? remaining[0] : remaining.find((a) => a.active) || remaining[0];
         remaining = remaining.map((a) => ({ ...a, active: a.id === nextActive.id }));
+        // Akun langsung hilang dari daftar + profilnya dibersihkan.
         setAccounts(remaining);
         setActiveAccountId(nextActive.id);
-        loadDemoAccount(nextActive.id);
-        setNotice(`"${target.label}" dihapus dari perangkat ini (contoh).`);
+        clearProfileState();
+        clearMediaCaches();
+        setPreview(null);
+        if (wasActive) loadDemoAccount(nextActive.id);
+        setAccountToRemove(null);
+        setModal(null);
+        showNotice(`"${target.label}" dihapus dari perangkat ini (contoh).`);
         goTo('manager');
         setTab('pengaturan');
       } else {
         const state = await callBackend('remove_account', { accountId: target.id });
+        // Terapkan daftar baru dan tutup modal DULU: akun terhapus
+        // langsung hilang dari daftar beserta profilnya, walau
+        // pengarahan layar sesudahnya gagal.
         applyAccountsState(state);
-        setNotice(`"${target.label}" dihapus dari perangkat ini. Channel privatnya di Telegram tidak dihapus.`);
-        await routeForActiveAccount();
+        clearProfileState();
+        clearMediaCaches();
+        setPreview(null);
+        setAccountToRemove(null);
+        setModal(null);
+        showNotice(`"${target.label}" dihapus dari perangkat ini. Channel privatnya di Telegram tidak dihapus.`);
+        if (wasActive) {
+          // Akun aktif berganti: arahkan ke layar akun baru.
+          await routeForActiveAccount();
+        } else {
+          // Akun aktif tidak berubah: tetap di Pengaturan agar
+          // daftar tanpa akun terhapus langsung terlihat, dan
+          // profil akun aktif dimuat ulang bersih.
+          setTab('pengaturan');
+          loadProfile();
+        }
       }
-      setAccountToRemove(null);
-      setModal(null);
     } catch (err) {
       setError(`Gagal menghapus akun: ${err?.message || err}`);
     } finally {
       setBusy(false);
+    }
+  }
+
+  // ----- Kustomisasi akun (profil Telegram + label lokal) -----
+
+  function demoProfileFor(accountId) {
+    if (!demoProfilesRef.current[accountId]) {
+      demoProfilesRef.current[accountId] = {
+        firstName: 'Contoh',
+        lastName: 'Pengguna',
+        username: 'contoh_pengguna',
+        bio: 'Bio contoh untuk mode demo.',
+        phone: null,
+        photoUrl: null,
+      };
+    }
+    return demoProfilesRef.current[accountId];
+  }
+
+  async function loadProfile() {
+    const account =
+      accounts.find((item) => item.id === activeAccountId) || accounts[0] || null;
+    setProfileError('');
+    if (demo) {
+      const contoh = demoProfileFor(activeAccountId);
+      setProfile(contoh);
+      setProfileForm({
+        label: account?.label || '',
+        firstName: contoh.firstName || '',
+        lastName: contoh.lastName || '',
+        bio: contoh.bio || '',
+      });
+      setProfilePhotoUrl(contoh.photoUrl || null);
+      return;
+    }
+    setProfileLoading(true);
+    setProfileForm((current) => ({ ...current, label: account?.label || '' }));
+    try {
+      const result = await callBackend('get_profile');
+      setProfile(result || null);
+      setProfilePhotoUrl(
+        result?.photoPath ? `${convertFileSrc(result.photoPath)}?v=${Date.now()}` : null,
+      );
+      setProfileForm({
+        label: account?.label || '',
+        firstName: result?.firstName || '',
+        lastName: result?.lastName || '',
+        bio: result?.bio || '',
+      });
+    } catch (err) {
+      setProfile(null);
+      setProfileError(`Gagal memuat profil akun: ${err?.message || err}`);
+    } finally {
+      setProfileLoading(false);
+    }
+  }
+
+  function startProfileEdit() {
+    setProfileError('');
+    setProfileEditing(true);
+  }
+
+  function cancelProfileEdit() {
+    // Kembalikan isian ke profil tersimpan, field disembunyikan lagi.
+    setProfileForm({
+      label: activeAccount?.label || '',
+      firstName: profile?.firstName || '',
+      lastName: profile?.lastName || '',
+      bio: profile?.bio || '',
+    });
+    setProfileError('');
+    setProfileEditing(false);
+  }
+
+  async function handleSaveProfile(event) {
+    event.preventDefault();
+    const label = profileForm.label.trim();
+    const firstName = profileForm.firstName.trim();
+    const lastName = profileForm.lastName.trim();
+    const bio = profileForm.bio.trim();
+    if (!label) {
+      setProfileError('Label akun tidak boleh kosong.');
+      return;
+    }
+    if (!firstName) {
+      setProfileError('Nama depan tidak boleh kosong.');
+      return;
+    }
+    if (bio.length > 70) {
+      setProfileError('Bio maksimal 70 karakter.');
+      return;
+    }
+    setProfileBusy(true);
+    setProfileError('');
+    try {
+      if (demo) {
+        const contoh = demoProfileFor(activeAccountId);
+        Object.assign(contoh, { firstName, lastName, bio, localOverride: true });
+        setProfile({ ...contoh });
+        setAccounts((current) =>
+          current.map((item) =>
+            item.id === activeAccountId ? { ...item, label } : item,
+          ),
+        );
+        setProfileEditing(false);
+        showNotice('Profil contoh disimpan di demo ini saja.');
+        return;
+      }
+      const updated = await callBackend('update_profile', {
+        firstName,
+        lastName,
+        bio,
+      });
+      if (updated) {
+        setProfile(updated);
+        if (updated.photoPath) {
+          setProfilePhotoUrl(`${convertFileSrc(updated.photoPath)}?v=${Date.now()}`);
+        }
+      }
+      if (activeAccount && label !== activeAccount.label) {
+        try {
+          const state = await callBackend('rename_account', {
+            accountId: activeAccount.id,
+            label,
+          });
+          applyAccountsState(state);
+        } catch (err) {
+          setProfileError(
+            `Profil Private tersimpan, tapi label akun gagal diganti: ${err?.message || err}`,
+          );
+          return;
+        }
+      }
+      setProfileEditing(false);
+      showNotice('Profil Private diperbarui. Akun Telegram tidak berubah.');
+    } catch (err) {
+      setProfileError(`Gagal menyimpan profil: ${err?.message || err}`);
+    } finally {
+      setProfileBusy(false);
+    }
+  }
+
+  // Foto profil: demo memakai object URL pratinjau lokal; mode asli
+  // memilih berkas lewat dialog lalu mengirim path-nya ke backend.
+  function handleDemoProfilePhoto(event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const contoh = demoProfileFor(activeAccountId);
+    if (contoh.photoUrl) URL.revokeObjectURL(contoh.photoUrl);
+    contoh.photoUrl = url;
+    contoh.localOverride = true;
+    setProfilePhotoUrl(url);
+    showNotice('Foto contoh tampil sebagai pratinjau demo.');
+  }
+
+  async function handleProfilePhotoClick() {
+    if (demo) {
+      profilePhotoInputRef.current?.click();
+      return;
+    }
+    let selected;
+    try {
+      selected = await openDialog({
+        multiple: false,
+        directory: false,
+        title: 'Pilih foto profil',
+        filters: [{ name: 'Gambar', extensions: ['jpg', 'jpeg', 'png', 'webp'] }],
+      });
+    } catch (err) {
+      setProfileError(`Gagal membuka pemilih foto: ${err?.message || err}`);
+      return;
+    }
+    const path = Array.isArray(selected) ? selected[0] : selected;
+    if (!path) return; // pengguna membatalkan
+    setProfileBusy(true);
+    setProfileError('');
+    try {
+      await callBackend('set_profile_photo', { path });
+      // Muat ulang profil tampilan: foto lokal Private yang baru
+      // menang, foto profil Telegram tidak berubah.
+      await loadProfile();
+      showNotice('Foto akun Private diperbarui. Foto Telegram tidak berubah.');
+    } catch (err) {
+      setProfileError(`Gagal mengganti foto profil: ${err?.message || err}`);
+    } finally {
+      setProfileBusy(false);
+    }
+  }
+
+  // Kembalikan nama/bio/foto mengikuti Telegram lagi (hapus
+  // kustomisasi lokal Private).
+  async function handleClearLocalProfile() {
+    if (demo) {
+      const contoh = demoProfileFor(activeAccountId);
+      Object.assign(contoh, {
+        firstName: 'Contoh',
+        lastName: 'Pengguna',
+        bio: 'Bio contoh untuk mode demo.',
+        photoUrl: null,
+      });
+      setProfile({ ...contoh });
+      setProfilePhotoUrl(null);
+      setProfileForm((current) => ({
+        ...current,
+        firstName: contoh.firstName,
+        lastName: contoh.lastName,
+        bio: contoh.bio,
+      }));
+      showNotice('Profil contoh kembali seperti awal demo.');
+      return;
+    }
+    setProfileBusy(true);
+    setProfileError('');
+    try {
+      const result = await callBackend('clear_local_profile');
+      setProfile(result || null);
+      setProfilePhotoUrl(
+        result?.photoPath ? `${convertFileSrc(result.photoPath)}?v=${Date.now()}` : null,
+      );
+      setProfileForm((current) => ({
+        ...current,
+        firstName: result?.firstName || '',
+        lastName: result?.lastName || '',
+        bio: result?.bio || '',
+      }));
+      showNotice('Nama, bio, dan foto kembali mengikuti Telegram.');
+    } catch (err) {
+      setProfileError(`Gagal mengembalikan profil Telegram: ${err?.message || err}`);
+    } finally {
+      setProfileBusy(false);
     }
   }
 
@@ -778,10 +2019,27 @@ export default function App() {
       progress = Math.min(100, progress + 8 + Math.random() * 18);
       if (progress >= 100) {
         clearInterval(timer);
-        updateTransfer(id, { progress: 100, status: 'selesai' });
+        setTransfers((current) =>
+          current.map((item) =>
+            item.id === id
+              ? { ...item, progress: 100, doneBytes: item.size, status: 'selesai' }
+              : item,
+          ),
+        );
         if (onDone) onDone();
       } else {
-        updateTransfer(id, { progress: Math.round(progress), status: 'berjalan' });
+        setTransfers((current) =>
+          current.map((item) =>
+            item.id === id
+              ? {
+                  ...item,
+                  progress: Math.round(progress),
+                  doneBytes: Math.round((item.size * progress) / 100),
+                  status: 'berjalan',
+                }
+              : item,
+          ),
+        );
       }
     }, 280);
     timersRef.current.push(timer);
@@ -790,7 +2048,15 @@ export default function App() {
   function addTransfer(name, kind, size = 0) {
     const id = nextTransferId();
     setTransfers((current) => [
-      { id, name, kind, size, progress: demo ? 0 : null, status: 'berjalan' },
+      {
+        id,
+        name,
+        kind,
+        size,
+        doneBytes: 0,
+        progress: demo ? 0 : null,
+        status: 'berjalan',
+      },
       ...current,
     ]);
     return id;
@@ -813,10 +2079,14 @@ export default function App() {
             folderId,
             kind: 'file',
             encrypted: true,
+            // Demo saja: gambar pilihan pengguna bisa dipratinjau lokal.
+            demoUrl: file.type.startsWith('image/')
+              ? URL.createObjectURL(file)
+              : undefined,
           },
           ...current,
         ]);
-        setNotice(`"${file.name}" masuk daftar demo saja.`);
+        showNotice(`"${file.name}" masuk daftar demo saja.`);
       });
     }
   }
@@ -845,10 +2115,26 @@ export default function App() {
       const name = baseName(localPath);
       const id = addTransfer(name, 'unggah');
       try {
+        // Progres nyata dari backend: persen + MB terunggah dari
+        // total, tampil selama unggah berjalan di tab Transfer.
+        const onProgress = new Channel();
+        onProgress.onmessage = (event) => {
+          updateTransfer(id, {
+            progress: event.percent,
+            doneBytes: event.doneBytes,
+            size: event.totalBytes,
+            status: 'berjalan',
+          });
+        };
         // eslint-disable-next-line no-await-in-loop
-        const created = await callBackend('upload_file', { localPath, folderId });
+        const created = await callBackend('upload_file', {
+          localPath,
+          folderId,
+          onProgress,
+        });
         updateTransfer(id, {
           progress: 100,
+          doneBytes: created?.size ?? 0,
           status: 'selesai',
           size: created?.size ?? 0,
         });
@@ -865,7 +2151,7 @@ export default function App() {
     if (demo) {
       const id = addTransfer(file.name, 'unduh', file.size);
       simulateTransfer(id, () => {
-        setNotice(`Ini demo, jadi "${file.name}" tidak diunduh.`);
+        showNotice(`Ini demo, jadi "${file.name}" tidak diunduh.`);
       });
       return;
     }
@@ -888,12 +2174,209 @@ export default function App() {
         fileId: file.id,
         destPath,
       });
-      updateTransfer(id, { progress: 100, status: 'selesai' });
-      setNotice(`Berkas tersimpan di: ${savedPath || destPath}`);
+      updateTransfer(id, {
+        progress: 100,
+        doneBytes: file.size,
+        status: 'selesai',
+      });
+      showNotice(`Berkas tersimpan di: ${savedPath || destPath}`);
     } catch (err) {
       updateTransfer(id, { status: 'gagal' });
       setError(`Gagal mengunduh "${file.name}": ${err?.message || err}`);
     }
+  }
+
+  // Preview layar penuh gambar/suara/video. Gambar bisa digeser ke
+  // gambar lain di folder yang sama dan di-zoom hanya dengan cubit
+  // (pinch), tanpa tombol zoom manual. Mode asli: backend mendekripsi ke salinan
+  // sementara di folder privat aplikasi, frontend memutarnya lewat
+  // asset protocol Tauri. Salinan dihapus saat preview ditutup /
+  // brankas dikunci. Demo: gambar contoh SVG berlabel demo.
+  async function openPreview(file, siblings = null) {
+    const kind = previewKind(file);
+    if (!kind) return;
+    setMenuId(null);
+    setPreviewZoom(1);
+    setPreviewPan({ x: 0, y: 0 });
+    setPreviewSwipeX(0);
+    const sibs =
+      siblings ||
+      (kind === 'image'
+        ? files
+            .filter(
+              (item) =>
+                previewKind(item) === 'image' &&
+                (item.folderId ?? null) === (file.folderId ?? null),
+            )
+            .sort((a, b) => a.name.localeCompare(b.name, 'id'))
+        : [file]);
+    const index = Math.max(0, sibs.findIndex((item) => item.id === file.id));
+    if (demo) {
+      setPreview({
+        file,
+        kind,
+        url: kind === 'image' ? demoImageUrl(file) : null,
+        loading: false,
+        error: '',
+        siblings: sibs,
+        index,
+      });
+      return;
+    }
+    const cachedPreview = previewCache.get(file.id);
+    if (cachedPreview?.url) {
+      setPreview({ file, kind: cachedPreview.kind || kind, url: cachedPreview.url, loading: false, error: '', siblings: sibs, index });
+      return;
+    }
+    setPreview({ file, kind, url: null, loading: true, error: '', siblings: sibs, index });
+    try {
+      const result = await callBackend('preview_file', { fileId: file.id });
+      if (result?.path) {
+        previewCache.set(file.id, {
+          kind: result?.kind || kind,
+          url: convertFileSrc(result.path),
+        });
+      }
+      setPreview((current) =>
+        current && current.file.id === file.id
+          ? {
+              file,
+              kind: result?.kind || kind,
+              url: result?.path ? convertFileSrc(result.path) : null,
+              loading: false,
+              error: result?.path ? '' : 'Pratinjau tidak tersedia untuk berkas ini.',
+              siblings: sibs,
+              index,
+            }
+          : current,
+      );
+    } catch (err) {
+      const floodSecs = floodWaitSecondsOf(err);
+      if (floodSecs) {
+        // Thumbnail berikutnya juga berhenti selama cooldown.
+        thumbnailCooldownUntil = Math.max(
+          thumbnailCooldownUntil,
+          Date.now() + floodSecs * 1000,
+        );
+      }
+      setPreview((current) =>
+        current && current.file.id === file.id
+          ? {
+              file,
+              kind,
+              url: null,
+              loading: false,
+              error: floodSecs
+                ? 'Telegram membatasi permintaan pratinjau.'
+                : `Gagal membuka pratinjau: ${err?.message || err}`,
+              retryAt: floodSecs ? Date.now() + floodSecs * 1000 : null,
+              siblings: sibs,
+              index,
+            }
+          : current,
+      );
+    }
+  }
+
+  function previewSibling(delta) {
+    if (!preview || preview.kind !== 'image' || !preview.siblings?.length) return;
+    // Selama FLOOD_WAIT, geser gambar tidak mengirim request baru.
+    if (preview.retryAt && preview.retryAt > Date.now()) return;
+    const next = preview.index + delta;
+    if (next < 0 || next >= preview.siblings.length) return;
+    openPreview(preview.siblings[next], preview.siblings);
+  }
+
+  function zoomPreview(nextZoom) {
+    const clamped = Math.min(4, Math.max(1, nextZoom));
+    setPreviewZoom(clamped);
+    if (clamped === 1) setPreviewPan({ x: 0, y: 0 });
+  }
+
+  // Gestur preview gambar: satu jari geser (swipe antar gambar saat
+  // skala 1, pan saat zoom), dua jari cubit (pinch) untuk zoom.
+  // Tidak ada zoom ketuk dua kali / tombol manual.
+  const previewGestureRef = useRef({
+    pointers: new Map(),
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    pinchDistance: 0,
+    pinchZoom: 1,
+    moved: 0,
+  });
+
+  function previewPointerDown(event) {
+    const gesture = previewGestureRef.current;
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Pointer sintetis/tidak aktif: gestur tetap dilacak manual.
+    }
+    gesture.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (gesture.pointers.size === 1) {
+      gesture.startX = event.clientX;
+      gesture.startY = event.clientY;
+      gesture.lastX = event.clientX;
+      gesture.lastY = event.clientY;
+      gesture.moved = 0;
+    } else if (gesture.pointers.size === 2) {
+      const [a, b] = [...gesture.pointers.values()];
+      gesture.pinchDistance = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      gesture.pinchZoom = previewZoom;
+      setPreviewSwipeX(0);
+    }
+  }
+
+  function previewPointerMove(event) {
+    const gesture = previewGestureRef.current;
+    if (!gesture.pointers.has(event.pointerId)) return;
+    gesture.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (gesture.pointers.size === 2) {
+      const [a, b] = [...gesture.pointers.values()];
+      const distance = Math.hypot(a.x - b.x, a.y - b.y);
+      zoomPreview(gesture.pinchZoom * (distance / gesture.pinchDistance));
+      return;
+    }
+    const dx = event.clientX - gesture.lastX;
+    const dy = event.clientY - gesture.lastY;
+    gesture.lastX = event.clientX;
+    gesture.lastY = event.clientY;
+    gesture.moved += Math.abs(dx) + Math.abs(dy);
+    if (previewZoom > 1) {
+      const maxX = (window.innerWidth / 2) * (previewZoom - 1) + 40;
+      const maxY = (window.innerHeight / 2) * (previewZoom - 1) + 40;
+      setPreviewPan((pan) => ({
+        x: Math.min(maxX, Math.max(-maxX, pan.x + dx)),
+        y: Math.min(maxY, Math.max(-maxY, pan.y + dy)),
+      }));
+    } else {
+      setPreviewSwipeX(event.clientX - gesture.startX);
+    }
+  }
+
+  function previewPointerUp(event) {
+    const gesture = previewGestureRef.current;
+    const wasSingle = gesture.pointers.size === 1;
+    gesture.pointers.delete(event.pointerId);
+    if (!wasSingle) return;
+    const totalDx = event.clientX - gesture.startX;
+    const totalDy = event.clientY - gesture.startY;
+    setPreviewSwipeX(0);
+    if (previewZoom === 1 && Math.abs(totalDx) > 56 && Math.abs(totalDx) > Math.abs(totalDy)) {
+      previewSibling(totalDx < 0 ? 1 : -1);
+    }
+  }
+
+  function closePreview() {
+    setPreview(null);
+    setPreviewZoom(1);
+    setPreviewPan({ x: 0, y: 0 });
+    setPreviewSwipeX(0);
+    // Salinan pratinjau sengaja di-cache selama brankas terbuka
+    // agar membuka lagi tidak mengunduh ulang (FLOOD_WAIT);
+    // backend membuangnya saat brankas dikunci/ganti akun.
   }
 
   async function handleDelete() {
@@ -910,7 +2393,7 @@ export default function App() {
       }
       setModal(null);
       setFileToDelete(null);
-      setNotice(`"${target.name}" dihapus.`);
+      showNotice(`"${target.name}" dihapus.`);
     } catch (err) {
       setError(`Gagal menghapus berkas: ${err?.message || err}`);
     } finally {
@@ -950,7 +2433,7 @@ export default function App() {
       );
       setNewFolderName('');
       setModal(null);
-      setNotice(`Folder virtual "${name}" dibuat.`);
+      showNotice(`Folder virtual "${name}" dibuat.`);
     } catch (err) {
       setError(`Gagal membuat folder: ${err?.message || err}`);
     } finally {
@@ -1050,7 +2533,7 @@ export default function App() {
         const ids = new Set(selectedFiles.map((file) => file.id));
         setFiles((current) => current.filter((file) => !ids.has(file.id)));
       }
-      setNotice(`${selectedFiles.length} berkas dihapus.`);
+      showNotice(`${selectedFiles.length} berkas dihapus.`);
       setSelectedIds([]);
       setModal(null);
     } catch (err) {
@@ -1198,6 +2681,7 @@ export default function App() {
         <button type="submit" className="button button-primary button-block" disabled={busy}>
           {busy ? 'Menyimpan…' : 'Simpan dan lanjut'}
         </button>
+        {cancelAddButton}
       </form>,
     );
   }
@@ -1229,6 +2713,7 @@ export default function App() {
         >
           Kembali ke kredensial API
         </button>
+        {cancelAddButton}
       </form>,
     );
   }
@@ -1270,6 +2755,7 @@ export default function App() {
             {resendIn > 0 ? `Kirim ulang dalam ${resendIn} detik` : 'Kirim ulang kode'}
           </button>
         </div>
+        {cancelAddButton}
       </form>,
     );
   }
@@ -1300,6 +2786,7 @@ export default function App() {
         >
           Masuk dengan nomor lain
         </button>
+        {cancelAddButton}
       </form>,
     );
   }
@@ -1311,11 +2798,14 @@ export default function App() {
       setting
         ? 'Passphrase ini dipakai mengenkripsi berkas. Pakai frasa yang gampang diingat, susah ditebak.'
         : 'Isi passphrase untuk membuka daftar berkas.',
+      <>
       <form className="auth-form" onSubmit={handlePassphrase}>
         <div className="encryption-note">
           <Icon name="shield" size={20} />
           <p>
-            Passphrase tidak disimpan. Kalau lupa, berkasnya tidak bisa dibuka lagi.
+            {rememberStatus.stored
+              ? 'Passphrase tersimpan terenkripsi di HP ini, dibuka dengan sidik jari/PIN. Kalau lupa passphrase aslinya, berkas tetap tidak bisa dibuka lagi.'
+              : 'Passphrase tidak disimpan. Kalau lupa, berkasnya tidak bisa dibuka lagi.'}
           </p>
         </div>
 
@@ -1328,8 +2818,50 @@ export default function App() {
           onToggle: () => setShowPassphrase((value) => !value),
           autoComplete: setting ? 'new-password' : 'current-password',
           placeholder: 'Minimal 8 karakter',
-          hint: 'Contoh frasa: kuda-baterai-benar-panjang. Hindari tanggal lahir dan nama.',
+          hint: setting
+            ? 'Contoh frasa: kuda-baterai-benar-panjang. Hindari tanggal lahir dan nama.'
+            : null,
         })}
+
+        {!setting && rememberStatus.stored ? (
+          <button
+            type="button"
+            className="button button-primary button-block"
+            disabled={busy}
+            onClick={handleRememberUnlock}
+          >
+            {busy ? 'Menunggu sidik jari/PIN…' : 'Buka dengan sidik jari / PIN'}
+          </button>
+        ) : null}
+
+        {rememberStatus.available && !rememberStatus.stored ? (
+          <label className="remember-row">
+            <input
+              type="checkbox"
+              checked={rememberChecked}
+              onChange={(event) => setRememberChecked(event.target.checked)}
+            />
+            <span>
+              <strong>Ingat passphrase di HP ini</strong>
+              <small>
+                Tersimpan terenkripsi Android Keystore; buka berikutnya
+                cukup sidik jari/PIN, tanpa mengetik. Bisa dimatikan di
+                Pengaturan.
+              </small>
+            </span>
+          </label>
+        ) : null}
+
+        {!setting && !resetOpen ? (
+          <button
+            type="button"
+            className="text-button reset-link"
+            disabled={busy}
+            onClick={() => setResetOpen(true)}
+          >
+            Reset
+          </button>
+        ) : null}
 
         {setting
           ? passwordField({
@@ -1347,7 +2879,72 @@ export default function App() {
         <button type="submit" className="button button-primary button-block" disabled={busy}>
           {busy ? 'Membuka…' : setting ? 'Simpan passphrase dan buka brankas' : 'Buka brankas'}
         </button>
-      </form>,
+        {cancelAddButton}
+      </form>
+      {!setting && resetOpen ? (
+        <form className="auth-form reset-vault" onSubmit={handleResetVault}>
+          <div className="alert alert-error" role="alert">
+            Reset menghapus header dan manifest lama di channel, lalu membuat
+            brankas baru. Berkas lama tidak bisa dibuka lagi sesudah ini.
+            Pakai hanya bila passphrase yang benar tetap ditolak atau
+            passphrase memang lupa.
+          </div>
+          {passwordField({
+            id: 'reset-passphrase',
+            label: 'Passphrase baru',
+            value: resetPassphrase,
+            onChange: setResetPassphrase,
+            show: showPassphrase,
+            onToggle: () => setShowPassphrase((value) => !value),
+            autoComplete: 'new-password',
+            placeholder: 'Minimal 8 karakter',
+          })}
+          {passwordField({
+            id: 'reset-passphrase-confirm',
+            label: 'Ulangi passphrase baru',
+            value: resetPassphraseConfirm,
+            onChange: setResetPassphraseConfirm,
+            show: showPassphrase,
+            onToggle: () => setShowPassphrase((value) => !value),
+            autoComplete: 'new-password',
+            placeholder: 'Ketik ulang passphrase baru yang sama',
+          })}
+          <div className="field">
+            <label htmlFor="reset-confirmation">Ketik RESET untuk mengonfirmasi</label>
+            <input
+              id="reset-confirmation"
+              type="text"
+              value={resetConfirmation}
+              onChange={(event) => setResetConfirmation(event.target.value)}
+              autoComplete="off"
+              autoCapitalize="characters"
+              spellCheck="false"
+              placeholder="RESET"
+            />
+          </div>
+          <button
+            type="submit"
+            className="button button-danger button-block"
+            disabled={
+              busy ||
+              resetConfirmation.trim() !== 'RESET' ||
+              resetPassphrase.trim().length < 8 ||
+              resetPassphrase !== resetPassphraseConfirm
+            }
+          >
+            {busy ? 'Mereset…' : 'Reset brankas dan buat yang baru'}
+          </button>
+          <button
+            type="button"
+            className="button button-ghost button-block"
+            disabled={busy}
+            onClick={() => setResetOpen(false)}
+          >
+            Batal, kembali membuka brankas
+          </button>
+        </form>
+      ) : null}
+      </>,
     );
   }
 
@@ -1359,13 +2956,7 @@ export default function App() {
         </span>
       );
     }
-    const kind = fileKind(entry.name);
-    return (
-      <span className={`entry-icon ${kind.tone}${large ? ' large' : ''}`}>
-        <Icon name={kind.icon} size={large ? 30 : 22} />
-        <small>{extensionOf(entry.name)}</small>
-      </span>
-    );
+    return <FileThumb entry={entry} large={large} demo={demo} />;
   }
 
   function entryMeta(entry) {
@@ -1391,6 +2982,11 @@ export default function App() {
           </button>
         ) : (
           <>
+            {previewKind(entry) ? (
+              <button type="button" onClick={() => openPreview(entry)}>
+                <Icon name="eye" size={17} /> Lihat
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => {
@@ -1431,6 +3027,7 @@ export default function App() {
           onClick={() => {
             if (selectedIds.length > 0 && entry.kind !== 'folder') toggleSelect(entry.id);
             else if (entry.kind === 'folder') openFolder(entry.id);
+            else if (previewKind(entry)) openPreview(entry);
             else setMenuId(menuId === entry.id ? null : entry.id);
           }}
           aria-label={entry.kind === 'folder' ? `Buka folder ${entry.name}` : entry.name}
@@ -1455,7 +3052,7 @@ export default function App() {
             aria-label={`Menu ${entry.name}`}
             aria-expanded={menuId === entry.id}
           >
-            <Icon name="dots" size={20} />
+            <Icon name="dots" size={14} />
           </button>
           {entryMenu(entry)}
         </span>
@@ -1473,6 +3070,7 @@ export default function App() {
           onClick={() => {
             if (selectedIds.length > 0 && entry.kind !== 'folder') toggleSelect(entry.id);
             else if (entry.kind === 'folder') openFolder(entry.id);
+            else if (previewKind(entry)) openPreview(entry);
             else setMenuId(menuId === entry.id ? null : entry.id);
           }}
           aria-label={entry.kind === 'folder' ? `Buka folder ${entry.name}` : entry.name}
@@ -1492,7 +3090,7 @@ export default function App() {
             aria-label={`Menu ${entry.name}`}
             aria-expanded={menuId === entry.id}
           >
-            <Icon name="dots" size={19} />
+            <Icon name="dots" size={14} />
           </button>
           {entryMenu(entry)}
         </span>
@@ -1504,8 +3102,12 @@ export default function App() {
   const formatLabel = FORMAT_FILTERS.find((f) => f.id === category)?.label || 'Semua';
   const recentFiles = [...files]
     .filter((f) => matchesFormat(f, category))
+    .filter(
+      (f) =>
+        !searching || f.name.toLowerCase().includes(query.trim().toLowerCase()),
+    )
     .sort((a, b) => new Date(b.modifiedAt) - new Date(a.modifiedAt))
-    .slice(0, 6);
+    .slice(0, searching ? 50 : 6);
   const rootFolders = folders.filter((f) => (f.parentId ?? null) === null);
   const isHome = tab === 'berkas' && !currentFolderId;
   const sortLabel = { date: 'Terbaru', name: 'Nama A–Z', size: 'Terbesar' }[sort];
@@ -1596,6 +3198,23 @@ export default function App() {
             <Icon name="lock" size={15} />
             Terenkripsi
           </span>
+          <button
+            type="button"
+            className="theme-toggle notif-bell"
+            onClick={() => setNotifOpen((open) => !open)}
+            aria-label={
+              unreadCount > 0
+                ? `Notifikasi, ${unreadCount} belum dibaca`
+                : 'Notifikasi'
+            }
+            aria-expanded={notifOpen}
+            title="Notifikasi"
+          >
+            <Icon name="bell" size={21} />
+            {unreadCount > 0 ? (
+              <span className="notif-badge">{unreadCount > 99 ? '99+' : unreadCount}</span>
+            ) : null}
+          </button>
           {themeToggle}
         </span>
       </header>
@@ -1620,7 +3239,7 @@ export default function App() {
                     <h1>Penyimpanan</h1>
                     <p>Channel privat, isinya terenkripsi</p>
                   </div>
-                  <button type="button" className="avatar-user" onClick={() => setTab('pengaturan')} aria-label="Buka pengaturan akun"><Icon name="user" size={22} /></button>
+                  <button type="button" className="avatar-user" onClick={() => setTab('pengaturan')} aria-label="Buka pengaturan akun">{profilePhotoUrl ? <img src={profilePhotoUrl} alt="" /> : <Icon name="user" size={22} />}</button>
                 </div>
                 {!searching ? (
                 <div className="storage-card">
@@ -1641,22 +3260,28 @@ export default function App() {
                   <button
                     type="button"
                     className="home-view-toggle"
-                    onClick={() => setView(view === 'grid' ? 'list' : 'grid')}
-                    aria-label={view === 'grid' ? 'Tampilkan folder sebagai daftar' : 'Tampilkan folder sebagai kisi'}
-                    title={view === 'grid' ? 'Daftar' : 'Kisi'}
+                    onClick={() => setFolderView(folderView === 'grid' ? 'list' : 'grid')}
+                    aria-label={folderView === 'grid' ? 'Tampilkan folder sebagai daftar' : 'Tampilkan folder sebagai kisi'}
+                    title={folderView === 'grid' ? 'Daftar' : 'Kisi'}
                   >
-                    <ViewIcon name={view === 'grid' ? 'list' : 'grid'} size={22} />
+                    <ViewIcon name={folderView === 'grid' ? 'list' : 'grid'} size={22} />
                   </button>
                 </div>
-                <div className="home-folders">
-                  {rootFolders.map((folder) => (
-                    <button type="button" key={folder.id} className="home-folder" onClick={() => openFolder(folder.id)}>
-                      <span className="home-folder-icon"><Icon name="folder" size={30} /></span>
-                      <strong>{folder.name}</strong>
-                      <small>{files.filter((f) => f.folderId === folder.id).length} berkas</small>
-                    </button>
-                  ))}
-                </div>
+                {folderView === 'grid' ? (
+                  <div className="home-folders">
+                    {rootFolders.map((folder) => (
+                      <button type="button" key={folder.id} className="home-folder" onClick={() => openFolder(folder.id)}>
+                        <span className="home-folder-icon"><Icon name="folder" size={30} /></span>
+                        <strong>{folder.name}</strong>
+                        <small>{files.filter((f) => f.folderId === folder.id).length} berkas</small>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <section className="entry-list home-folder-list" aria-label="Daftar folder">
+                    {rootFolders.map((folder) => entryRow(folder))}
+                  </section>
+                )}
                 <div className="home-section-head"><h2>Kategori</h2></div>
                 <div className="category-chips" role="group" aria-label="Kategori berkas">
                   {CATEGORIES.map((cat) => (
@@ -1722,9 +3347,9 @@ export default function App() {
                 <div className="view-toggle" role="group" aria-label="Tampilan berkas">
                   <button
                     type="button"
-                    className={view === 'list' ? 'toggle-button active' : 'toggle-button'}
-                    onClick={() => setView('list')}
-                    aria-pressed={view === 'list'}
+                    className={fileView === 'list' ? 'toggle-button active' : 'toggle-button'}
+                    onClick={() => setFileView('list')}
+                    aria-pressed={fileView === 'list'}
                     aria-label="Tampilan daftar"
                     title="Daftar"
                   >
@@ -1732,9 +3357,9 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    className={view === 'grid' ? 'toggle-button active' : 'toggle-button'}
-                    onClick={() => setView('grid')}
-                    aria-pressed={view === 'grid'}
+                    className={fileView === 'grid' ? 'toggle-button active' : 'toggle-button'}
+                    onClick={() => setFileView('grid')}
+                    aria-pressed={fileView === 'grid'}
                     aria-label="Tampilan kisi"
                     title="Kisi"
                   >
@@ -1750,6 +3375,8 @@ export default function App() {
             {isHome ? (
               recentFiles.length === 0 ? (
                 <section className="empty-state"><Icon name="folder" size={38} /><h2>{category === 'semua' ? 'Belum ada berkas' : `Tidak ada berkas ${formatLabel.toLowerCase()}`}</h2><p>{category === 'semua' ? 'Ketuk tombol + untuk mengunggah berkas pertama.' : 'Ganti filter format di search bar untuk melihat berkas lain.'}</p></section>
+              ) : fileView === 'grid' ? (
+                <section className="entry-grid" aria-label="Kisi berkas terbaru">{recentFiles.map(entryCard)}</section>
               ) : (
                 <section className="entry-list" aria-label="Berkas terbaru">{recentFiles.map(entryRow)}</section>
               )
@@ -1763,7 +3390,7 @@ export default function App() {
                     : 'Ketuk tombol + untuk mengunggah berkas atau membuat folder.'}
                 </p>
               </section>
-            ) : view === 'list' ? (
+            ) : fileView === 'list' ? (
               <section className="entry-list" aria-label="Daftar folder dan berkas">
                 {entries.map(entryRow)}
               </section>
@@ -1853,7 +3480,11 @@ export default function App() {
                           }
                         />
                       </span>
-                      <span className="transfer-size">{formatBytes(item.size)}</span>
+                      <span className="transfer-size">
+                        {item.status === 'berjalan' && item.size > 0
+                          ? `${formatBytes(item.doneBytes || 0)} dari ${formatBytes(item.size)} ter${item.kind === 'unggah' ? 'unggah' : 'unduh'}`
+                          : formatBytes(item.size)}
+                      </span>
                     </span>
                   </li>
                 ))}
@@ -1878,6 +3509,170 @@ export default function App() {
             </div>
             {notice ? <div className="alert alert-notice" role="status">{notice}</div> : null}
             {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+            <h2 className="settings-heading">Kustomisasi akun</h2>
+            <p className="settings-note">
+              {demo
+                ? 'Demo lokal: nama, bio, dan foto di bawah hanya contoh di perangkat ini, tidak dikirim ke Telegram.'
+                : 'Awalnya nama, bio, dan foto mengikuti Telegram. Diubah di sini hanya berlaku di Private pada HP ini, akun Telegram tidak berubah.'}
+            </p>
+            <form className="profile-card" onSubmit={handleSaveProfile}>
+              <div className="profile-head">
+                <span className="profile-avatar" aria-hidden="true">
+                  {profilePhotoUrl ? (
+                    <img
+                      src={profilePhotoUrl}
+                      alt=""
+                      onError={() => setProfilePhotoUrl(null)}
+                    />
+                  ) : (
+                    <span>
+                      {(profileForm.firstName.trim()[0] ||
+                        profileForm.label.trim()[0] ||
+                        '?').toUpperCase()}
+                    </span>
+                  )}
+                </span>
+                <span className="profile-head-text">
+                  <strong>
+                    {[profileForm.firstName, profileForm.lastName]
+                      .filter(Boolean)
+                      .join(' ') || 'Profil akun'}
+                    {demo ? <span className="active-badge">Contoh</span> : null}
+                  </strong>
+                  <small>
+                    {profileLoading
+                      ? 'Memuat profil…'
+                      : [
+                          profile?.username ? `@${profile.username}` : null,
+                          profile?.phone || activeAccount?.phone || null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || 'Username dan nomor tampil di sini'}
+                  </small>
+                  {profileEditing ? (
+                    <button
+                      type="button"
+                      className="text-button profile-photo-button"
+                      onClick={handleProfilePhotoClick}
+                      disabled={profileBusy || profileLoading}
+                    >
+                      <Icon name="camera" size={16} /> Ganti foto profil
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="text-button profile-photo-button"
+                      onClick={startProfileEdit}
+                      disabled={profileBusy || profileLoading}
+                    >
+                      <Icon name="edit" size={16} /> Edit profil
+                    </button>
+                  )}
+                </span>
+              </div>
+              <input
+                ref={profilePhotoInputRef}
+                type="file"
+                accept="image/*"
+                hidden
+                onChange={handleDemoProfilePhoto}
+                aria-label="Pilih foto profil contoh"
+              />
+              {profileError ? (
+                <div className="alert alert-error" role="alert">{profileError}</div>
+              ) : null}
+              {profileEditing ? (
+                <>
+              <div className="field">
+                <label htmlFor="profile-label">Label akun di HP ini</label>
+                <input
+                  id="profile-label"
+                  type="text"
+                  value={profileForm.label}
+                  onChange={(event) =>
+                    setProfileForm((current) => ({ ...current, label: event.target.value }))
+                  }
+                  placeholder="Contoh: Akun utama"
+                  autoComplete="off"
+                />
+              </div>
+              <div className="profile-name-row">
+                <div className="field">
+                  <label htmlFor="profile-first-name">Nama depan</label>
+                  <input
+                    id="profile-first-name"
+                    type="text"
+                    value={profileForm.firstName}
+                    onChange={(event) =>
+                      setProfileForm((current) => ({
+                        ...current,
+                        firstName: event.target.value,
+                      }))
+                    }
+                    placeholder="Nama depan di Private"
+                    autoComplete="given-name"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="profile-last-name">Nama belakang</label>
+                  <input
+                    id="profile-last-name"
+                    type="text"
+                    value={profileForm.lastName}
+                    onChange={(event) =>
+                      setProfileForm((current) => ({
+                        ...current,
+                        lastName: event.target.value,
+                      }))
+                    }
+                    placeholder="Opsional"
+                    autoComplete="family-name"
+                  />
+                </div>
+              </div>
+              <div className="field">
+                <label htmlFor="profile-bio">Bio</label>
+                <input
+                  id="profile-bio"
+                  type="text"
+                  value={profileForm.bio}
+                  maxLength={70}
+                  onChange={(event) =>
+                    setProfileForm((current) => ({ ...current, bio: event.target.value }))
+                  }
+                  placeholder="Bio singkat di Private"
+                  autoComplete="off"
+                />
+                <p className="field-hint">{profileForm.bio.length}/70 karakter</p>
+              </div>
+              <button
+                type="submit"
+                className="button button-primary button-block"
+                disabled={profileBusy || profileLoading}
+              >
+                {profileBusy ? 'Menyimpan…' : 'Simpan profil Private'}
+              </button>
+              <button
+                type="button"
+                className="button button-ghost button-block"
+                disabled={profileBusy}
+                onClick={cancelProfileEdit}
+              >
+                Batal
+              </button>
+                </>
+              ) : null}
+              {profile?.localOverride ? (
+                <button
+                  type="button"
+                  className="button button-ghost button-block"
+                  disabled={profileBusy || profileLoading}
+                  onClick={handleClearLocalProfile}
+                >
+                  Kembali mengikuti Telegram
+                </button>
+              ) : null}
+            </form>
             <h2 className="settings-heading">Tampilan</h2>
             <div className="settings-list">
               <div className="settings-row theme-row">
@@ -1992,11 +3787,36 @@ export default function App() {
                 </span>
                 <Icon name="chevronRight" size={18} />
               </button>
+              <button
+                type="button"
+                className="settings-row button-row"
+                onClick={handleRememberToggle}
+                disabled={busy || (!rememberStatus.available && !rememberStatus.stored)}
+              >
+                <span className="entry-icon doc"><Icon name="shield" size={22} /></span>
+                <span className="settings-text">
+                  <strong>Ingat passphrase di HP ini</strong>
+                  <small>
+                    {rememberStatus.stored
+                      ? 'Aktif: buka brankas cukup sidik jari/PIN. Ketuk untuk mematikan.'
+                      : rememberStatus.available
+                        ? 'Mati: ketuk untuk menyimpan terenkripsi, dibuka sidik jari/PIN.'
+                        : 'Butuh kunci layar sidik jari/PIN dan Android 9+.'}
+                  </small>
+                </span>
+                <span className={rememberStatus.stored ? 'active-badge' : 'inactive-badge'}>
+                  {rememberStatus.stored ? 'Aktif' : 'Mati'}
+                </span>
+              </button>
               <button type="button" className="settings-row button-row" onClick={handleLock}>
                 <span className="entry-icon pdf"><Icon name="lock" size={22} /></span>
                 <span className="settings-text">
                   <strong>Kunci brankas</strong>
-                  <small>Passphrase diminta lagi untuk membuka berkas.</small>
+                  <small>
+                    {rememberStatus.stored
+                      ? 'Buka lagi cukup sidik jari/PIN.'
+                      : 'Passphrase diminta lagi untuk membuka berkas.'}
+                  </small>
                 </span>
                 <Icon name="chevronRight" size={18} />
               </button>
@@ -2099,6 +3919,10 @@ export default function App() {
         >
           <Icon name="plus" size={26} />
         </button>
+        <button type="button" className="bottom-nav-item" onClick={handleLock}>
+          <Icon name="lock" size={22} />
+          <span>Kunci</span>
+        </button>
         <button
           type="button"
           className={tab === 'pengaturan' ? 'bottom-nav-item active' : 'bottom-nav-item'}
@@ -2108,11 +3932,282 @@ export default function App() {
           <span className="nav-settings-icon"><Icon name="settings" size={22} /></span>
           <span>Pengaturan</span>
         </button>
-        <button type="button" className="bottom-nav-item" onClick={handleLock}>
-          <Icon name="lock" size={22} />
-          <span>Kunci</span>
-        </button>
       </nav>
+
+      {notifOpen ? (
+        <>
+          <button
+            type="button"
+            className="menu-scrim"
+            aria-label="Tutup notifikasi"
+            onClick={() => setNotifOpen(false)}
+          />
+          <section className="notif-panel" aria-label="Pusat notifikasi">
+            <div className="notif-heading">
+              <h2>Notifikasi</h2>
+              {unreadCount > 0 ? (
+                <button type="button" className="text-button" onClick={markAllNotificationsRead}>
+                  Tandai semua dibaca
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => setNotifOpen(false)}
+                aria-label="Tutup notifikasi"
+              >
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            {notifications.length === 0 ? (
+              <p className="notif-empty">
+                Belum ada notifikasi. Pemberitahuan seperti folder dibuat
+                atau berkas terhapus akan muncul di sini.
+              </p>
+            ) : (
+              <ul className="notif-list">
+                {notifications.map((item) => (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      className={item.read ? 'notif-item read' : 'notif-item unread'}
+                      onClick={() => markNotificationRead(item.id)}
+                      aria-label={
+                        item.read
+                          ? item.text
+                          : `${item.text} (belum dibaca, ketuk untuk menandai dibaca)`
+                      }
+                    >
+                      <span className="notif-dot" aria-hidden="true" />
+                      <span className="notif-text">
+                        <span>{item.text}</span>
+                        <small>
+                          {new Date(item.at).toLocaleString('id-ID', {
+                            day: 'numeric',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                          {item.read ? '' : ' · Belum dibaca'}
+                        </small>
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </>
+      ) : null}
+
+      {preview ? (
+        <div
+          className="viewer"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Pratinjau ${preview.file.name}`}
+        >
+          <div className="viewer-top">
+            <button
+              type="button"
+              className="viewer-button"
+              onClick={closePreview}
+              aria-label="Tutup pratinjau"
+            >
+              <Icon name="x" size={22} />
+            </button>
+            <span className="viewer-title">
+              <strong title={preview.file.name}>{preview.file.name}</strong>
+              <small>
+                {formatBytes(preview.file.size)} · {formatDate(preview.file.modifiedAt)}
+                {preview.kind === 'image' && preview.siblings?.length > 1
+                  ? ` · ${preview.index + 1} dari ${preview.siblings.length}`
+                  : ''}
+                {demo ? ' · Demo lokal' : ''}
+              </small>
+            </span>
+            <button
+              type="button"
+              className="viewer-button"
+              onClick={() => {
+                const file = preview.file;
+                closePreview();
+                handleDownload(file);
+              }}
+              aria-label={`Unduh ${preview.file.name}`}
+              title="Unduh"
+            >
+              <Icon name="download" size={21} />
+            </button>
+          </div>
+
+          <div
+            className={preview.kind === 'image' ? 'viewer-stage image' : 'viewer-stage'}
+            onPointerDown={preview.kind === 'image' ? previewPointerDown : undefined}
+            onPointerMove={preview.kind === 'image' ? previewPointerMove : undefined}
+            onPointerUp={preview.kind === 'image' ? previewPointerUp : undefined}
+            onPointerCancel={preview.kind === 'image' ? previewPointerUp : undefined}
+          >
+            {preview.loading ? (
+              <p className="preview-status">Mendekripsi berkas untuk pratinjau…</p>
+            ) : preview.error ? (
+              <div className="viewer-error">
+                <div className="alert alert-error" role="alert">
+                  {preview.error}
+                  {preview.retryAt && preview.retryAt > previewNow
+                    ? ` Tunggu ${formatCountdown((preview.retryAt - previewNow) / 1000)} lagi, lalu coba lagi.`
+                    : ''}
+                </div>
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={Boolean(preview.retryAt && preview.retryAt > previewNow)}
+                  onClick={() => openPreview(preview.file, preview.siblings)}
+                >
+                  {preview.retryAt && preview.retryAt > previewNow
+                    ? `Coba lagi dalam ${formatCountdown((preview.retryAt - previewNow) / 1000)}`
+                    : 'Coba lagi'}
+                </button>
+              </div>
+            ) : preview.kind === 'image' && preview.url ? (
+              <img
+                className="viewer-image"
+                src={preview.url}
+                alt={preview.file.name}
+                draggable={false}
+                style={{
+                  transform: `translate(${previewPan.x + previewSwipeX}px, ${previewPan.y}px) scale(${previewZoom})`,
+                }}
+              />
+            ) : preview.kind === 'audio' ? (
+              <div className="preview-audio viewer-media">
+                <span className="entry-icon audio large">
+                  <Icon name="music" size={30} />
+                  <small>{extensionOf(preview.file.name)}</small>
+                </span>
+                {preview.url ? (
+                  <audio controls autoPlay src={preview.url} aria-label={preview.file.name} />
+                ) : (
+                  <p className="preview-status">Contoh demo, tidak ada suara aslinya.</p>
+                )}
+              </div>
+            ) : preview.kind === 'video' ? (
+              preview.url ? (
+                <video
+                  className="viewer-video"
+                  controls
+                  autoPlay
+                  playsInline
+                  src={preview.url}
+                  aria-label={preview.file.name}
+                  onLoadedData={(event) => {
+                    // Video lama belum punya thumbnail: tangkap frame
+                    // ini sekali, simpan kecil terenkripsi (backfill).
+                    if (!demo) {
+                      window.setTimeout(
+                        () => backfillThumbnail(preview.file, event.currentTarget),
+                        600,
+                      );
+                    }
+                  }}
+                />
+              ) : (
+                <div className="preview-audio viewer-media">
+                  <span className="entry-icon video large">
+                    <Icon name="video" size={30} />
+                    <small>{extensionOf(preview.file.name)}</small>
+                  </span>
+                  <p className="preview-status">Contoh demo, tidak ada video aslinya.</p>
+                </div>
+              )
+            ) : (
+              <p className="preview-status">Pratinjau tidak tersedia untuk berkas ini.</p>
+            )}
+
+            {preview.kind === 'image' && preview.siblings?.length > 1 ? (
+              <>
+                <button
+                  type="button"
+                  className="viewer-nav prev"
+                  onClick={() => previewSibling(-1)}
+                  disabled={preview.index === 0 || Boolean(preview.retryAt && preview.retryAt > previewNow)}
+                  aria-label="Gambar sebelumnya"
+                >
+                  <Icon name="chevronLeft" size={26} />
+                </button>
+                <button
+                  type="button"
+                  className="viewer-nav next"
+                  onClick={() => previewSibling(1)}
+                  disabled={preview.index >= preview.siblings.length - 1 || Boolean(preview.retryAt && preview.retryAt > previewNow)}
+                  aria-label="Gambar berikutnya"
+                >
+                  <Icon name="chevronRight" size={26} />
+                </button>
+              </>
+            ) : null}
+          </div>
+
+          <div className="viewer-bottom">
+            {preview.kind === 'image' ? (
+              <>
+                <span className="viewer-hint">
+                  Geser untuk gambar lain · cubit untuk zoom
+                </span>
+              </>
+            ) : (
+              <span className="viewer-hint">
+                {demo
+                  ? 'Demo lokal, berkas contoh.'
+                  : 'Salinan sementara dihapus saat pratinjau ditutup.'}
+              </span>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {modal === 'remember-passphrase' ? (
+        <div className="modal-backdrop" role="presentation">
+          <form className="modal" onSubmit={handleRememberEnable} aria-label="Ingat passphrase di HP ini">
+            <div className="modal-heading">
+              <h2>Ingat passphrase di HP ini</h2>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => setModal(null)}
+                aria-label="Tutup"
+              >
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <p>
+              Passphrase disimpan terenkripsi Android Keystore dan hanya
+              bisa dibuka sidik jari/PIN layar HP ini. Ketik passphrase
+              brankas untuk mengaktifkannya; bisa dimatikan kapan pun di
+              Pengaturan.
+            </p>
+            {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+            {passwordField({
+              id: 'remember-passphrase-input',
+              label: 'Passphrase brankas',
+              value: rememberInput,
+              onChange: setRememberInput,
+              show: showPassphrase,
+              onToggle: () => setShowPassphrase((value) => !value),
+              autoComplete: 'current-password',
+              placeholder: 'Passphrase yang membuka brankas ini',
+            })}
+            <div className="modal-actions">
+              <button type="button" className="button button-secondary" onClick={() => setModal(null)}>
+                Batal
+              </button>
+              <button type="submit" className="button button-primary" disabled={busy}>
+                {busy ? 'Menyimpan…' : 'Simpan terenkripsi'}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
 
       {modal === 'folder' ? (
         <div className="modal-backdrop" role="presentation">

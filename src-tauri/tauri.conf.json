@@ -2,7 +2,13 @@
   "$schema": "https://schema.tauri.app/config/2",
   "app": {
     "security": {
-      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost",
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$APPDATA/**"
+        ]
+      }
     },
     "windows": [
       {
@@ -34,7 +40,7 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "longDescription": "Private — drive pribadi terenkripsi. File dienkripsi di perangkat sebelum diunggah.",
+    "longDescription": "Private \u2014 drive pribadi terenkripsi. File dienkripsi di perangkat sebelum diunggah.",
     "shortDescription": "Private encrypted cloud drive",
     "targets": "all"
   },
