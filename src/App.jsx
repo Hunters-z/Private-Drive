@@ -619,6 +619,12 @@ export default function App() {
 
   // Alur layar: setup -> phone -> otp -> twofa (bila perlu) -> passphrase -> manager
   const [screen, setScreen] = useState('setup');
+  // Layar loading buka aplikasi: tampil selagi cek awal backend
+  // (akun/sesi/berkas) berjalan; hanya cincin mengelilingi logo
+  // yang bergerak. Demo tidak menunggu apa pun; ?boot=1 pratinjau.
+  const bootPreview =
+    demo && new URLSearchParams(window.location.search).has('boot');
+  const [booting, setBooting] = useState(!demo || bootPreview);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -1049,6 +1055,8 @@ export default function App() {
       } catch {
         // Backend belum siap/offline: tetap di layar setup, alur manual
         // akan menampilkan error aslinya.
+      } finally {
+        if (!cancelled) setBooting(false);
       }
     })();
     return () => {
@@ -2639,6 +2647,18 @@ export default function App() {
         <footer className="auth-footer">
           Berkas dienkripsi di HP ini sebelum disimpan. Passphrase tidak disimpan.
         </footer>
+      </div>
+    );
+  }
+
+  if (booting) {
+    return (
+      <div className="boot-splash" role="status" aria-label="Private sedang dimuat">
+        <div className="boot-logo-wrap">
+          <span className="boot-ring" aria-hidden="true" />
+          <img className="boot-logo" src={incognitoIcon} alt="" />
+        </div>
+        <strong>Private</strong>
       </div>
     );
   }

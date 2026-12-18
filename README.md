@@ -401,7 +401,18 @@ Telegram apa pun:
   opak biru berisi satu logo tengah + nama Private untuk Android 12+,
   tanpa branding image terpisah agar tidak ada logo dobel
   besar+kecil); splash awal WebView sama komposisinya, logo SVG
-  inline agar tidak bergantung muatan berkas.
+  inline agar tidak bergantung muatan berkas, dengan animasi loading
+  hanya cincin berputar mengelilingi logo; logo dan nama diam.
+  Layar loading React memakai komposisi yang sama agar tidak ada
+  flash/logo dobel, cincin diam bila reduced motion, tanpa library
+  animasi tambahan (cincin CSS murni, tanpa beban bundle ekstra untuk
+  hasil yang sama), dan tidak menahan layar pertama lebih lama
+  dari cek awalnya. Tombol titik tiga berkas 18×26 px duduk
+  8 px dari tepi kanan kartu kisi agar tidak menempel pojok.
+  Tombol memantul halus saat ditekan lalu dilepas dan
+  modal/bottom-sheet membesar lembut saat dibuka, CSS murni tanpa
+  library animasi tambahan dan tanpa mengubah loading hanya-cincin
+  di atas; keduanya mati bila reduced motion aktif di perangkat.
   Resource terverifikasi `aapt2 compile`.
 - Di HP asli: APK debug terpasang, login Telegram asli tembus sampai
   passphrase; error manifest kosong sesudahnya sudah diperbaiki di

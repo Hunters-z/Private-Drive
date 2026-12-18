@@ -30,16 +30,36 @@
         color: #fff;
         font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       }
-      .splash-logo {
+      .splash-logo-wrap {
+        position: relative;
         width: min(56vw, 220px);
-        height: auto;
+        aspect-ratio: 1;
+        display: grid;
+        place-items: center;
       }
-      .splash strong { font-size: 34px; font-weight: 700; letter-spacing: .2px; }
+      .splash-ring {
+        position: absolute; inset: 2%;
+        border-radius: 50%;
+        border: 2px solid rgba(255,255,255,.18);
+        border-top-color: rgba(255,255,255,.95);
+        animation: splash-spin 1.5s linear infinite;
+      }
+      .splash-ring::after {
+        content: ""; position: absolute; inset: 7%;
+        border-radius: 50%;
+        border: 1px solid rgba(255,255,255,.10);
+      }
+      @keyframes splash-spin { to { transform: rotate(360deg); } }
+      @media (prefers-reduced-motion: reduce) {
+        .splash-ring { animation: none !important; }
+      }
     </style>
   </head>
   <body>
     <div id="root">
       <div class="splash" role="status" aria-label="Private sedang dimuat">
+        <div class="splash-logo-wrap">
+          <span class="splash-ring" aria-hidden="true"></span>
         <svg class="splash-logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" role="img" aria-label="Private">
   
   <defs>
@@ -69,6 +89,7 @@
     <rect x="452" y="622" width="96" height="34" rx="17"/>
   </g>
 </svg>
+        </div>
         <strong>Private</strong>
       </div>
     </div>

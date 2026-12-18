@@ -1095,7 +1095,7 @@ p {
 .entry-icon.large small{font-size:12px}
 .entry-card-main strong{width:100%;font-size:13px;font-weight:600;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;min-height:34px}
 .entry-card-main small{width:100%;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
-.card-menu{position:absolute;top:2px;right:0}
+.card-menu{position:absolute;top:6px;right:8px}
 .card-menu .dots-button{width:44px;height:44px}
 .card-check{position:absolute;top:8px;left:8px}
 .fab{position:fixed;right:18px;bottom:92px;z-index:46;width:58px;height:58px;border:none;border-radius:var(--r-lg);background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 10px 24px rgba(11,110,79,.32);transition:transform 160ms ease,background-color 160ms ease}
@@ -1294,7 +1294,7 @@ p {
 .search-filter:active{background:var(--ink-soft)}
 .bottom-nav-plus{background:var(--ink);box-shadow:0 6px 16px rgba(23,24,29,.28)}
 .entry-list{background:#fff;border:1px solid var(--border);border-radius:var(--r-lg);overflow:hidden}
-.entry-list .entry-row{background:#fff;border:none;border-bottom:1px solid var(--border);border-radius:0;margin-bottom:0;padding:2px 8px}
+.entry-list .entry-row{background:#fff;border:none;border-bottom:1px solid var(--border);border-radius:0;margin-bottom:0;padding:2px 12px 2px 8px}
 .entry-list .entry-row:last-child{border-bottom:none}
 .entry-list .entry-row.selected{background:var(--accent-soft)}
 .home-section-head h2{font-size:15px}
@@ -1588,3 +1588,136 @@ html,body{background:var(--page);color:var(--text)}
 .dots-button{width:18px;height:26px;min-width:18px;min-height:26px;padding:0;border:1px solid var(--border);border-radius:6px;background:var(--surface-hover);color:var(--muted);box-shadow:none}
 .dots-button:hover,.dots-button:active{background:var(--accent-soft);color:var(--accent);border-color:var(--border-strong)}
 .card-menu .dots-button{width:18px;height:26px}
+
+/* Loading buka aplikasi: komposisi sama dengan splash index.html
+   agar tidak ada flash/logo dobel saat React mengambil alih.
+   Hanya cincin yang berputar mengelilingi logo; logo + nama diam.
+   Cincin diam bila reduced motion. */
+.boot-splash{min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;background:#364fc7;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.boot-logo-wrap{position:relative;width:min(56vw,220px);aspect-ratio:1;display:grid;place-items:center}
+.boot-ring{position:absolute;inset:2%;border-radius:50%;border:2px solid rgba(255,255,255,.18);border-top-color:rgba(255,255,255,.95);animation:boot-spin 1.5s linear infinite}
+.boot-ring::after{content:"";position:absolute;inset:7%;border-radius:50%;border:1px solid rgba(255,255,255,.10)}
+.boot-logo{width:82%;height:auto}
+.boot-splash strong{font-size:34px;font-weight:700;letter-spacing:.2px}
+@keyframes boot-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){
+  .boot-ring{animation:none !important}
+}
+
+/* ---------- Animasi pilihan: tombol memantul + modal membesar ----------
+   CSS murni, tanpa library/package animasi tambahan, dan TIDAK
+   menyentuh loading di atas (tetap hanya cincin berputar di logo).
+   Memakai properti `scale` terpisah dari `transform` agar tidak
+   menimpa transform yang sudah ada (FAB berputar 45deg saat terbuka,
+   tombol + navigasi bawah bergeser naik, menu titik tiga desktop
+   bergeser -50%): ketiganya tetap persis, hanya skalanya memantul.
+   WebView lama tanpa properti `scale` cukup tidak beranimasi;
+   tombol dan modal tetap berfungsi penuh. */
+
+/* Tombol: menyusut cepat saat ditekan, lalu memantul halus
+   (sedikit melewati ukuran asli) saat dilepas. */
+.button,.icon-button,.text-button,.bottom-nav-plus,.bottom-nav-item,
+.fab,.fab-actions button,.search-filter,.search-clear,.theme-toggle,
+.home-view-toggle,.category-chip,.home-folder,.account-button,
+.theme-option,.selection-action,.viewer-button,.zoom-level,
+.toggle-button,.crumb,.entry-menu button,.format-option,
+.avatar-user,.notif-item{
+  transition:scale 300ms cubic-bezier(.34,1.56,.64,1),
+    background-color 140ms ease,border-color 140ms ease,
+    transform 200ms ease;
+}
+.button:active:not(:disabled),.icon-button:active:not(:disabled),
+.text-button:active:not(:disabled),
+.bottom-nav-plus:active:not(:disabled),
+.bottom-nav-item:active:not(:disabled),.fab:active:not(:disabled),
+.fab-actions button:active:not(:disabled),
+.search-filter:active:not(:disabled),
+.search-clear:active:not(:disabled),
+.theme-toggle:active:not(:disabled),
+.home-view-toggle:active:not(:disabled),
+.category-chip:active:not(:disabled),
+.account-button:active:not(:disabled),
+.theme-option:active:not(:disabled),
+.selection-action:active:not(:disabled),
+.viewer-button:active:not(:disabled),
+.zoom-level:active:not(:disabled),
+.toggle-button:active:not(:disabled),.crumb:active:not(:disabled),
+.entry-menu button:active:not(:disabled),
+.format-option:active:not(:disabled),
+.avatar-user:active:not(:disabled),
+.notif-item:active:not(:disabled){
+  scale:.95;
+  transition-duration:90ms,140ms,140ms,200ms;
+}
+/* Tombol lebar/kartu menyusut lebih sedikit agar tidak terasa goyang. */
+.button-block:active:not(:disabled),
+.home-folder:active:not(:disabled){scale:.98}
+/* Titik tiga kecil 18x26: susut lebih dalam agar tetap terasa. */
+.dots-button:active:not(:disabled){scale:.88}
+
+/* Modal membesar lembut dari tengah dengan settle kecil;
+   latarnya memudar masuk. */
+.modal-backdrop{animation:private-fade-in 200ms ease both}
+.modal{
+  animation:private-grow-in 320ms cubic-bezier(.22,1.18,.36,1) both;
+  transform-origin:center;
+}
+@keyframes private-fade-in{from{opacity:0}to{opacity:1}}
+@keyframes private-grow-in{
+  from{opacity:0;scale:.93}
+  60%{opacity:1;scale:1.012}
+  to{opacity:1;scale:1}
+}
+
+/* Bottom sheet (menu titik tiga, bilah pilihan, aksi +) membesar
+   lembut dari tepi bawah; menu/panel kecil dari sudut asalnya. */
+.entry-menu,.selection-bar,.fab-actions button{
+  animation:private-sheet-in 300ms cubic-bezier(.22,1.18,.36,1) both;
+  transform-origin:50% 100%;
+}
+.fab-actions button:nth-child(2){animation-delay:45ms}
+@keyframes private-sheet-in{
+  from{opacity:0;scale:.95}
+  60%{opacity:1;scale:1.008}
+  to{opacity:1;scale:1}
+}
+.format-menu,.notif-panel{
+  animation:private-grow-in 260ms cubic-bezier(.22,1.18,.36,1) both;
+  transform-origin:top right;
+}
+
+/* Reduced motion: semua pantulan dan pembesaran di atas mati
+   (cincin loading sudah diam lewat aturan boot-ring di atas). */
+@media (prefers-reduced-motion:reduce){
+  .button,.icon-button,.text-button,.bottom-nav-plus,.bottom-nav-item,
+  .fab,.fab-actions button,.search-filter,.search-clear,.theme-toggle,
+  .home-view-toggle,.category-chip,.home-folder,.account-button,
+  .theme-option,.selection-action,.viewer-button,.zoom-level,
+  .toggle-button,.crumb,.entry-menu button,.format-option,
+  .avatar-user,.notif-item{transition:none}
+  .button:active:not(:disabled),.icon-button:active:not(:disabled),
+  .text-button:active:not(:disabled),
+  .bottom-nav-plus:active:not(:disabled),
+  .bottom-nav-item:active:not(:disabled),.fab:active:not(:disabled),
+  .fab-actions button:active:not(:disabled),
+  .search-filter:active:not(:disabled),
+  .search-clear:active:not(:disabled),
+  .theme-toggle:active:not(:disabled),
+  .home-view-toggle:active:not(:disabled),
+  .category-chip:active:not(:disabled),
+  .home-folder:active:not(:disabled),
+  .account-button:active:not(:disabled),
+  .theme-option:active:not(:disabled),
+  .selection-action:active:not(:disabled),
+  .viewer-button:active:not(:disabled),
+  .zoom-level:active:not(:disabled),
+  .toggle-button:active:not(:disabled),.crumb:active:not(:disabled),
+  .entry-menu button:active:not(:disabled),
+  .format-option:active:not(:disabled),
+  .avatar-user:active:not(:disabled),
+  .notif-item:active:not(:disabled),
+  .button-block:active:not(:disabled),
+  .dots-button:active:not(:disabled){scale:1}
+  .modal-backdrop,.modal,.entry-menu,.selection-bar,
+  .fab-actions button,.format-menu,.notif-panel{animation:none !important}
+}
