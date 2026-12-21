@@ -26,7 +26,8 @@ import incognitoIcon from './assets/incognito.png';
  *   upload_file       { localPath, folderId, onProgress: Channel } -> FileEntry
  *                     onProgress menerima { doneBytes, totalBytes, percent }
  *                     berkala selama unggah berjalan
- *   download_file     { fileId: string, destPath: string } -> string (path akhir)
+ *   download_file     { fileId, destPath, destName } -> string (nama akhir;
+ *                     nama bentrok di tujuan diperbaiki angka di depan ekstensi)
  *   preview_file      { fileId: string } -> { path, name, mime, kind, size }
  *   thumbnail_file    { fileId: string } -> string | null (path thumbnail gambar;
  *                     jalur cepat thumbnail kecil terenkripsi di channel)
@@ -36,7 +37,7 @@ import incognitoIcon from './assets/incognito.png';
  *   rename_entry      { entryId, newName } -> FileEntry
  *   move_entry        { entryId, newParentId: string | null } -> FileEntry
  *   move_entries      { entryIds: string[], newParentId } -> jumlah (atomik)
- *   download_folder   { folderId, destPath } -> path akhir (ZIP)
+ *   download_folder   { folderId, destPath, destName } -> nama akhir (ZIP)
  *   change_passphrase { currentPassphrase, newPassphrase } -> peringatan|null
  *   delete_file       { fileId: string }
  *   list_accounts     {} -> { accounts: AccountInfo[], activeId }
@@ -2616,6 +2617,7 @@ export default function App() {
       const savedPath = await callBackend('download_file', {
         fileId: file.id,
         destPath,
+        destName: file.name,
       });
       updateTransfer(id, {
         progress: 100,
@@ -2956,7 +2958,7 @@ export default function App() {
     if (!destPath) return;
     const id = addTransfer(`${folder.name}.zip`, 'unduh', size);
     try {
-      const savedPath = await callBackend('download_folder', { folderId: folder.id, destPath });
+      const savedPath = await callBackend('download_folder', { folderId: folder.id, destPath, destName: `${folder.name}.zip` });
       updateTransfer(id, { progress: 100, doneBytes: size, status: 'selesai' });
       showNotice(`ZIP folder tersimpan di: ${savedPath || destPath}`);
     } catch (err) {

@@ -167,7 +167,12 @@ dialog simpan. Di Android dialog itu mengembalikan URI
 sementara di cache aplikasi, lalu disalin lewat ContentResolver
 (plugin Kotlin yang sama) ke tujuan pilihan pengguna dan berkas
 sementaranya dihapus. Jalur yang sama dipakai unduh ZIP folder
-dan unduh berkas cadangan passphrase.
+dan unduh berkas cadangan passphrase. Bila di folder tujuan sudah
+ada berkas bernama sama, Android membuat nama dengan angka di
+belakang ekstensi (misalnya `foto.png1`) yang tidak bisa dibuka;
+nama itu diperbaiki otomatis menjadi angka di depan ekstensi
+(`foto1.png`, lalu `foto2.png` dan seterusnya bila masih bentrok),
+jadi ekstensinya tetap benar dan berkas langsung bisa dibuka.
 
 Pusat notifikasi dibuka dari ikon lonceng dengan badge belum
 dibaca. Riwayat pemberitahuan tersimpan di sana dan bisa ditandai
@@ -377,8 +382,10 @@ terbukti di HP asli. Unduh, unduh ZIP, dan unduh cadangan
 passphrase memakai dialog simpan yang di Android juga
 mengembalikan URI `content://`: hasil dekripsi ditulis ke berkas
 sementara cache lalu disalin ke tujuan pilihan pengguna lewat
-ContentResolver. Perbaikan jalur simpan ini belum dites ulang di
-HP asli, termasuk hasil akhir unduh folder ZIP.
+ContentResolver. Perbaikan jalur simpan ini, termasuk perbaikan
+otomatis nama bentrok menjadi angka di depan ekstensi
+(`foto.png1` menjadi `foto1.png`), belum dites ulang di HP asli,
+termasuk hasil akhir unduh folder ZIP.
 
 Satu part, sampai 1,9 GB, dienkripsi dan didekripsi utuh di RAM.
 Part mendekati batas butuh RAM sekitar 2 kali ukurannya. Berkas

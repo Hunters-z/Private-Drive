@@ -348,19 +348,28 @@ fn temp_download_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Stri
 /// dialog simpan Android lewat plugin Kotlin (ContentResolver);
 /// mengembalikan nama tampilan berkas tujuan. Tanpa ini URI tujuan
 /// diperlakukan sebagai path biasa dan penulisan gagal
-/// "Read-only file system (os error 30)" di HP.
+/// "Read-only file system (os error 30)" di HP. `desired_name` adalah
+/// nama berkas yang diminta ("foto.png"): bila di folder tujuan sudah
+/// ada nama yang sama, Android membuat "foto.png1" (angka di belakang
+/// ekstensi, tidak bisa dibuka); plugin memperbaikinya otomatis
+/// menjadi "foto1.png" (angka di depan ekstensi).
 #[cfg(target_os = "android")]
 async fn copy_cache_to_content(
     app: &tauri::AppHandle,
     cache_file: &std::path::Path,
     uri: &str,
+    desired_name: &str,
 ) -> Result<String, String> {
     let copied: CopiedFile = app
         .state::<ContentCopy>()
         .0
         .run_mobile_plugin_async(
             "copyToContent",
-            serde_json::json!({ "uri": uri, "path": cache_file.to_string_lossy() }),
+            serde_json::json!({
+                "uri": uri,
+                "path": cache_file.to_string_lossy(),
+                "name": desired_name,
+            }),
         )
         .await
         .map_err(|_| {
@@ -393,9 +402,14 @@ async fn write_passphrase_backup(
     if dest_path.starts_with("content://") {
         let cache_file = temp_download_file(&app)?;
         let result = match std::fs::write(&cache_file, &contents) {
-            Ok(()) => copy_cache_to_content(&app, &cache_file, &dest_path)
-                .await
-                .map(|_| ()),
+            Ok(()) => copy_cache_to_content(
+                &app,
+                &cache_file,
+                &dest_path,
+                "private-cadangan-passphrase.json",
+            )
+            .await
+            .map(|_| ()),
             Err(e) => Err(format!("gagal menyimpan cadangan: {e}")),
         };
         remove_copied_cache(&cache_file);
@@ -594,6 +608,7 @@ async fn download_file(
     state: State<'_, AppState>,
     file_id: String,
     dest_path: String,
+    dest_name: Option<String>,
 ) -> Result<String, String> {
     #[cfg(target_os = "android")]
     if dest_path.starts_with("content://") {
@@ -606,12 +621,21 @@ async fn download_file(
             .await
             .map_err(err)
         {
-            Ok(_) => copy_cache_to_content(&app, &cache_file, &dest_path).await,
+            Ok(_) => {
+                copy_cache_to_content(
+                    &app,
+                    &cache_file,
+                    &dest_path,
+                    dest_name.as_deref().unwrap_or(""),
+                )
+                .await
+            }
             Err(e) => Err(e),
         };
         remove_copied_cache(&cache_file);
         return result;
     }
+    let _ = &dest_name;
     #[cfg(not(target_os = "android"))]
     let _ = &app;
     let dest_path = dest_path
@@ -787,7 +811,7 @@ async fn move_entries(
 }
 
 /// Unduh folder beserta subfoldernya sebagai satu berkas ZIP.
-/// Kontrak: `download_folder {folderId, destPath}` -> path/nama akhir.
+/// Kontrak: `download_folder {folderId, destPath, destName}` -> path/nama akhir.
 /// Tujuan `content://` Android ditangani sama seperti
 /// `download_file`: ZIP dibuat di berkas sementara cache, lalu
 /// disalin plugin Kotlin ke URI tujuan pilihan pengguna.
@@ -797,6 +821,7 @@ async fn download_folder(
     state: State<'_, AppState>,
     folder_id: String,
     dest_path: String,
+    dest_name: Option<String>,
 ) -> Result<String, String> {
     #[cfg(target_os = "android")]
     if dest_path.starts_with("content://") {
@@ -809,12 +834,21 @@ async fn download_folder(
             .await
             .map_err(err)
         {
-            Ok(_) => copy_cache_to_content(&app, &cache_file, &dest_path).await,
+            Ok(_) => {
+                copy_cache_to_content(
+                    &app,
+                    &cache_file,
+                    &dest_path,
+                    dest_name.as_deref().unwrap_or(""),
+                )
+                .await
+            }
             Err(e) => Err(e),
         };
         remove_copied_cache(&cache_file);
         return result;
     }
+    let _ = &dest_name;
     #[cfg(not(target_os = "android"))]
     let _ = &app;
     let dest_path = dest_path

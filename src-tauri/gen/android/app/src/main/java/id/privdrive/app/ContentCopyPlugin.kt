@@ -9,6 +9,7 @@ import android.media.MediaMetadataRetriever
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -33,6 +34,9 @@ class MakeThumbnailArgs {
 class CopyToContentArgs {
   lateinit var uri: String
   lateinit var path: String
+  // Nama berkas yang diminta (mis. "foto.png"); dipakai memperbaiki
+  // nama tujuan yang dibentrokkan penyedia dokumen Android.
+  var name: String? = null
 }
 
 /**
@@ -93,6 +97,13 @@ class ContentCopyPlugin(private val activity: Activity) : Plugin(activity) {
    * menyalin isinya lewat ContentResolver ke URI tujuan pilihan pengguna
    * (mode "wt" memotong isi lama bila berkas tujuan sudah ada), lalu Rust
    * menghapus berkas sementaranya. Mengembalikan nama tampilan tujuan.
+   *
+   * Bila di folder tujuan sudah ada berkas bernama sama, penyedia
+   * dokumen Android membuat berkas baru dengan angka di BELAKANG
+   * ekstensi ("foto.png1"), sehingga berkas tidak bisa dibuka. Sesudah
+   * isi tersalin, nama seperti itu diperbaiki otomatis lewat
+   * DocumentsContract.renameDocument menjadi angka di DEPAN ekstensi
+   * ("foto1.png", lalu "foto2.png" dan seterusnya bila masih bentrok).
    */
   @Command
   fun copyToContent(invoke: Invoke) {
@@ -118,16 +129,12 @@ class ContentCopyPlugin(private val activity: Activity) : Plugin(activity) {
           out.flush()
         }
       }
-      var displayName: String? = null
-      resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-        if (cursor.moveToFirst()) {
-          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-          if (idx >= 0) displayName = cursor.getString(idx)
-        }
-      }
+      // Perbaiki nama bentrok "foto.png1" -> "foto1.png" sesudah isi
+      // tersalin, supaya berkas hasil unduhan langsung bisa dibuka.
+      val (finalUri, finalName) = fixDuplicateExtension(uri, sanitizeFileName(args.name))
       val res = JSObject()
-      res.put("path", args.uri)
-      res.put("name", sanitizeFileName(displayName) ?: source.name)
+      res.put("path", finalUri.toString())
+      res.put("name", sanitizeFileName(finalName) ?: source.name)
       res.put("size", source.length())
       invoke.resolve(res)
     } catch (_: Exception) {
@@ -264,6 +271,105 @@ class ContentCopyPlugin(private val activity: Activity) : Plugin(activity) {
       try { renderer?.close() } catch (_: Exception) {}
       try { fd?.close() } catch (_: Exception) {}
     }
+  }
+
+  /** Nama tampilan (DISPLAY_NAME) dokumen `content://`, atau null. */
+  private fun displayName(uri: Uri): String? {
+    var name: String? = null
+    try {
+      activity.contentResolver
+        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { cursor ->
+          if (cursor.moveToFirst()) {
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) name = cursor.getString(idx)
+          }
+        }
+    } catch (_: Exception) {
+      // Nama tidak terbaca: pemanggil memakai nama cadangan.
+    }
+    return sanitizeFileName(name)
+  }
+
+  /**
+   * Nama perbaikan untuk nama tujuan yang dibentrokkan Android dengan
+   * angka di belakang ekstensi, atau null bila nama sudah benar.
+   * "foto.png1" -> "foto1.png", "arsip.zip12" -> "arsip12.zip",
+   * "foto.png (1)" -> "foto1.png". Nama yang diminta (`desired`)
+   * dipakai lebih dulu supaya ekstensi berangka seperti ".mp4" tidak
+   * salah dibaca ("video.mp41" dari "video.mp4" -> "video1.mp4");
+   * tanpa itu, daftar ekstensi umum yang dikenali.
+   */
+  private fun repairedDuplicateName(display: String, desired: String?): String? {
+    if (!desired.isNullOrBlank() && display != desired) {
+      val suffix = display.removePrefix(desired)
+      val digits = when {
+        suffix.isNotEmpty() && suffix.all { it.isDigit() } -> suffix
+        suffix.matches(Regex(""" \(\d+\)""")) -> suffix.filter { it.isDigit() }
+        else -> null
+      }
+      if (digits != null) {
+        val dot = desired.lastIndexOf('.')
+        // Tanpa ekstensi nama bentroknya sudah benar ("berkas1").
+        if (dot <= 0) return null
+        return desired.substring(0, dot) + digits + desired.substring(dot)
+      }
+    }
+    val known = Regex(
+      """^(.+)\.(png|jpe?g|gif|webp|bmp|heic|heif|svg|mp4|mov|mkv|webm|avi|3gp|mp3|wav|ogg|m4a|flac|aac|pdf|zip|rar|7z|tar|gz|json|txt|md|csv|docx?|xlsx?|pptx?|odt|ods|odp|apk|epub)(\d+)$""",
+      RegexOption.IGNORE_CASE
+    ).matchEntire(display)
+    if (known != null) {
+      return known.groupValues[1] + known.groupValues[3] + "." + known.groupValues[2]
+    }
+    val paren = Regex(
+      """^(.+)\.([A-Za-z][A-Za-z0-9]{0,15}) \((\d+)\)$"""
+    ).matchEntire(display)
+    if (paren != null) {
+      return paren.groupValues[1] + paren.groupValues[3] + "." + paren.groupValues[2]
+    }
+    return null
+  }
+
+  /** Naikkan angka di depan ekstensi: "foto1.png" -> "foto2.png". */
+  private fun incrementName(name: String): String {
+    val dot = name.lastIndexOf('.')
+    val stem = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    val trailing = stem.takeLastWhile { it.isDigit() }
+    if (trailing.isEmpty()) return stem + "1" + ext
+    val next = (trailing.toLongOrNull() ?: 0L) + 1
+    return stem.dropLast(trailing.length) + next + ext
+  }
+
+  /**
+   * Ganti nama dokumen tujuan yang ekstensinya rusak karena bentrok
+   * ("foto.png1") menjadi angka di depan ekstensi ("foto1.png").
+   * Bila nama perbaikan itu pun sudah ada, angka dinaikkan terus
+   * ("foto2.png", ...) sampai berhasil. Penyedia yang tidak mendukung
+   * ganti nama membiarkan nama apa adanya; isi berkas tetap tersimpan.
+   * Mengembalikan URI + nama akhir.
+   */
+  private fun fixDuplicateExtension(uri: Uri, desired: String?): Pair<Uri, String?> {
+    val display = displayName(uri) ?: return uri to null
+    var candidate = repairedDuplicateName(display, desired) ?: return uri to display
+    var currentUri = uri
+    repeat(50) {
+      try {
+        val renamed = DocumentsContract.renameDocument(
+          activity.contentResolver, currentUri, candidate
+        ) ?: throw IllegalStateException("ganti nama ditolak penyedia")
+        val newDisplay = displayName(renamed)
+        if (newDisplay == candidate) return renamed to newDisplay
+        // Penyedia membentrokkan lagi nama perbaikan itu (sudah ada
+        // berkasnya): naikkan angka dan coba nama berikutnya.
+        currentUri = renamed
+        candidate = incrementName(candidate)
+      } catch (_: Exception) {
+        candidate = incrementName(candidate)
+      }
+    }
+    return currentUri to displayName(currentUri)
   }
 
   private fun sanitizeFileName(raw: String?): String? {
