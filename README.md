@@ -162,7 +162,12 @@ cache aplikasi dengan nama asli berkas (plugin Kotlin
 `ContentCopyPlugin`), dienkripsi dari salinan itu, lalu salinannya
 dihapus. Selama unggah berjalan, tab Transfer menampilkan progres
 dari backend: persen dan MB terunggah dari total. Unduh memakai
-dialog simpan, lalu berkas didekripsi ke path tujuan.
+dialog simpan. Di Android dialog itu mengembalikan URI
+`content://`, bukan path, jadi berkas didekripsi dulu ke berkas
+sementara di cache aplikasi, lalu disalin lewat ContentResolver
+(plugin Kotlin yang sama) ke tujuan pilihan pengguna dan berkas
+sementaranya dihapus. Jalur yang sama dipakai unduh ZIP folder
+dan unduh berkas cadangan passphrase.
 
 Pusat notifikasi dibuka dari ikon lonceng dengan badge belum
 dibaca. Riwayat pemberitahuan tersimpan di sana dan bisa ditandai
@@ -368,8 +373,12 @@ besar-besaran, dan migrasi adalah pekerjaan terpisah.
 
 Unggah dari galeri yang mengembalikan URI `content://` sudah
 ditangani dengan menyalin isinya ke cache aplikasi, dan sudah
-terbukti di HP asli. Unduh dan unduh ZIP memakai dialog simpan.
-Hasil akhir unduh folder ZIP di HP asli belum dites.
+terbukti di HP asli. Unduh, unduh ZIP, dan unduh cadangan
+passphrase memakai dialog simpan yang di Android juga
+mengembalikan URI `content://`: hasil dekripsi ditulis ke berkas
+sementara cache lalu disalin ke tujuan pilihan pengguna lewat
+ContentResolver. Perbaikan jalur simpan ini belum dites ulang di
+HP asli, termasuk hasil akhir unduh folder ZIP.
 
 Satu part, sampai 1,9 GB, dienkripsi dan didekripsi utuh di RAM.
 Part mendekati batas butuh RAM sekitar 2 kali ukurannya. Berkas

@@ -29,6 +29,12 @@ class MakeThumbnailArgs {
   lateinit var path: String
 }
 
+@InvokeArg
+class CopyToContentArgs {
+  lateinit var uri: String
+  lateinit var path: String
+}
+
 /**
  * Dialog pilih berkas Android mengembalikan URI `content://`, bukan path
  * berkas yang bisa dibuka Rust. Plugin ini menyalin isinya lewat
@@ -76,6 +82,56 @@ class ContentCopyPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.resolve(res)
     } catch (e: Exception) {
       invoke.reject("berkas pilihan tidak bisa dibaca dari penyimpanan HP")
+    }
+  }
+
+  /**
+   * Kebalikan copyToCache: dialog simpan Android (ACTION_CREATE_DOCUMENT)
+   * mengembalikan URI `content://` tujuan, bukan path yang bisa ditulis
+   * Rust (menulisnya sebagai path gagal "Read-only file system"). Rust
+   * mendekripsi dulu ke berkas sementara di cache aplikasi, plugin ini
+   * menyalin isinya lewat ContentResolver ke URI tujuan pilihan pengguna
+   * (mode "wt" memotong isi lama bila berkas tujuan sudah ada), lalu Rust
+   * menghapus berkas sementaranya. Mengembalikan nama tampilan tujuan.
+   */
+  @Command
+  fun copyToContent(invoke: Invoke) {
+    val args = invoke.parseArgs(CopyToContentArgs::class.java)
+    try {
+      val uri = Uri.parse(args.uri)
+      val source = File(args.path)
+      if (!source.isFile) throw IllegalStateException("berkas sementara tidak ada")
+      val resolver = activity.contentResolver
+      val output = try {
+        resolver.openOutputStream(uri, "wt")
+      } catch (_: Exception) {
+        resolver.openOutputStream(uri)
+      } ?: throw IllegalStateException("tujuan simpan tidak bisa dibuka")
+      source.inputStream().use { stream ->
+        output.use { out ->
+          val buffer = ByteArray(64 * 1024)
+          while (true) {
+            val read = stream.read(buffer)
+            if (read < 0) break
+            out.write(buffer, 0, read)
+          }
+          out.flush()
+        }
+      }
+      var displayName: String? = null
+      resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (idx >= 0) displayName = cursor.getString(idx)
+        }
+      }
+      val res = JSObject()
+      res.put("path", args.uri)
+      res.put("name", sanitizeFileName(displayName) ?: source.name)
+      res.put("size", source.length())
+      invoke.resolve(res)
+    } catch (_: Exception) {
+      invoke.reject("berkas tidak bisa disimpan ke tujuan pilihan di penyimpanan HP")
     }
   }
 

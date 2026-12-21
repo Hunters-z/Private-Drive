@@ -368,6 +368,34 @@ fn normalize_profile_photo_path(path: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
+/// Path tujuan unduhan yang diterima core: berkas lokal biasa saja.
+/// Dialog simpan Android mengembalikan URI `content://`; shell
+/// mendekripsi ke berkas sementara cache lalu menyalinnya ke URI
+/// itu lewat ContentResolver. Bila URI tetap sampai ke core, tolak
+/// dengan pesan jelas, jangan perlakukan sebagai path (di HP itu
+/// gagal "Read-only file system (os error 30)").
+fn normalize_download_dest_path(path: &str) -> Result<PathBuf> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(Error::InvalidInput("Path tujuan unduhan kosong.".into()));
+    }
+    if path.starts_with("content://") {
+        return Err(Error::InvalidInput(
+            "Tujuan simpan Android (content://) harus ditulis aplikasi lewat ContentResolver, bukan sebagai path berkas."
+                .into(),
+        ));
+    }
+    if let Some(rest) = path.strip_prefix("file://") {
+        return Ok(PathBuf::from(rest));
+    }
+    if path.contains("://") {
+        return Err(Error::InvalidInput(
+            "Tujuan unduhan harus berkas lokal, bukan URL.".into(),
+        ));
+    }
+    Ok(PathBuf::from(path))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AccountRecord {
     id: String,
@@ -1549,7 +1577,7 @@ impl PrivateCore {
                 "folder tidak bisa diunduh sebagai satu file".into(),
             ));
         }
-        let mut dest = PathBuf::from(&dest_path);
+        let mut dest = normalize_download_dest_path(&dest_path)?;
         if dest.is_dir() {
             dest.push(&entry.name);
         }
@@ -1829,7 +1857,7 @@ impl PrivateCore {
                 "hanya folder yang bisa diunduh sebagai ZIP".into(),
             ));
         }
-        let mut dest = PathBuf::from(&dest_path);
+        let mut dest = normalize_download_dest_path(&dest_path)?;
         if dest.is_dir() {
             dest.push(format!("{}.zip", entry.name));
         }
@@ -2250,6 +2278,28 @@ mod tests {
         assert!(err.contains("content://"), "{err}");
         assert!(normalize_profile_photo_path("https://contoh/foto.jpg").is_err());
         assert!(normalize_profile_photo_path("  ").is_err());
+    }
+
+    #[test]
+    fn download_dest_path_normalization() {
+        assert_eq!(
+            normalize_download_dest_path("/tmp/hasil.png").unwrap(),
+            PathBuf::from("/tmp/hasil.png")
+        );
+        assert_eq!(
+            normalize_download_dest_path("file:///tmp/hasil.png").unwrap(),
+            PathBuf::from("/tmp/hasil.png")
+        );
+        // Tujuan dialog simpan Android content:// tanpa penulisan
+        // ContentResolver di shell: error jelas, bukan os error 30.
+        let err = normalize_download_dest_path(
+            "content://com.android.externalstorage.documents/document/primary%3ADownload%2Fhasil.png",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("content://"), "{err}");
+        assert!(normalize_download_dest_path("https://contoh/hasil.png").is_err());
+        assert!(normalize_download_dest_path("  ").is_err());
     }
 
     #[test]

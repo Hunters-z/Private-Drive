@@ -324,15 +324,89 @@ async fn passphrase_remember_clear(
     }
 }
 
+/// Berkas sementara di cache aplikasi untuk tujuan simpan Android
+/// `content://`: hasil dekripsi ditulis ke sini dulu, lalu disalin
+/// plugin Kotlin ke URI tujuan pilihan pengguna dan dihapus.
+/// Mengembalikan path berkas sementaranya (folder unik per panggilan).
+#[cfg(target_os = "android")]
+fn temp_download_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("downloads")
+        .join(format!("{nanos}"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("gagal menyiapkan unduhan: {e}"))?;
+    Ok(dir.join("unduhan.bin"))
+}
+
+/// Salin berkas sementara hasil dekripsi ke URI `content://` tujuan
+/// dialog simpan Android lewat plugin Kotlin (ContentResolver);
+/// mengembalikan nama tampilan berkas tujuan. Tanpa ini URI tujuan
+/// diperlakukan sebagai path biasa dan penulisan gagal
+/// "Read-only file system (os error 30)" di HP.
+#[cfg(target_os = "android")]
+async fn copy_cache_to_content(
+    app: &tauri::AppHandle,
+    cache_file: &std::path::Path,
+    uri: &str,
+) -> Result<String, String> {
+    let copied: CopiedFile = app
+        .state::<ContentCopy>()
+        .0
+        .run_mobile_plugin_async(
+            "copyToContent",
+            serde_json::json!({ "uri": uri, "path": cache_file.to_string_lossy() }),
+        )
+        .await
+        .map_err(|_| {
+            "berkas tidak bisa disimpan ke tujuan pilihan di penyimpanan HP".to_string()
+        })?;
+    Ok(if copied.name.is_empty() {
+        uri.to_string()
+    } else {
+        copied.name
+    })
+}
+
 /// Tulis berkas cadangan passphrase yang SUDAH terenkripsi frontend
 /// (AES-256-GCM, kata sandi cadangan terpisah) ke path pilihan
 /// pengguna dari dialog simpan. Backend tidak menerima passphrase
-/// polos di perintah ini.
+/// polos di perintah ini. Di Android dialog simpan mengembalikan
+/// URI `content://`: isi ditulis ke berkas sementara cache dulu,
+/// lalu disalin plugin Kotlin ke URI tujuan (path biasa gagal
+/// "Read-only file system" di HP).
 #[tauri::command]
-async fn write_passphrase_backup(dest_path: String, contents: String) -> Result<(), String> {
+async fn write_passphrase_backup(
+    app: tauri::AppHandle,
+    dest_path: String,
+    contents: String,
+) -> Result<(), String> {
     if contents.len() > 64 * 1024 || !contents.contains("private-passphrase-backup-v1") {
         return Err("isi cadangan tidak valid".into());
     }
+    #[cfg(target_os = "android")]
+    if dest_path.starts_with("content://") {
+        let cache_file = temp_download_file(&app)?;
+        let result = match std::fs::write(&cache_file, &contents) {
+            Ok(()) => copy_cache_to_content(&app, &cache_file, &dest_path)
+                .await
+                .map(|_| ()),
+            Err(e) => Err(format!("gagal menyimpan cadangan: {e}")),
+        };
+        remove_copied_cache(&cache_file);
+        return result;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = &app;
+    let dest_path = dest_path
+        .strip_prefix("file://")
+        .map(str::to_string)
+        .unwrap_or(dest_path);
     std::fs::write(&dest_path, contents).map_err(|e| format!("gagal menyimpan cadangan: {e}"))
 }
 
@@ -507,13 +581,43 @@ async fn upload_file(
     result
 }
 
-/// Unduh file ke `dest_path`; mengembalikan path akhir file hasil unduhan.
+/// Unduh file ke `dest_path`; mengembalikan path/nama akhir hasil
+/// unduhan. Di Android dialog simpan mengembalikan URI
+/// `content://` (bukan path): berkas didekripsi ke berkas sementara
+/// cache aplikasi dulu, lalu disalin plugin Kotlin lewat
+/// ContentResolver ke URI tujuan pilihan pengguna dan berkas
+/// sementaranya dihapus. Menulis URI itu sebagai path biasa gagal
+/// "Read-only file system (os error 30)" di HP.
 #[tauri::command]
 async fn download_file(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     file_id: String,
     dest_path: String,
 ) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    if dest_path.starts_with("content://") {
+        let cache_file = temp_download_file(&app)?;
+        let result = match state
+            .core
+            .lock()
+            .await
+            .download_file(file_id, cache_file.to_string_lossy().into_owned())
+            .await
+            .map_err(err)
+        {
+            Ok(_) => copy_cache_to_content(&app, &cache_file, &dest_path).await,
+            Err(e) => Err(e),
+        };
+        remove_copied_cache(&cache_file);
+        return result;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = &app;
+    let dest_path = dest_path
+        .strip_prefix("file://")
+        .map(str::to_string)
+        .unwrap_or(dest_path);
     state
         .core
         .lock()
@@ -683,13 +787,40 @@ async fn move_entries(
 }
 
 /// Unduh folder beserta subfoldernya sebagai satu berkas ZIP.
-/// Kontrak: `download_folder {folderId, destPath}` -> path akhir.
+/// Kontrak: `download_folder {folderId, destPath}` -> path/nama akhir.
+/// Tujuan `content://` Android ditangani sama seperti
+/// `download_file`: ZIP dibuat di berkas sementara cache, lalu
+/// disalin plugin Kotlin ke URI tujuan pilihan pengguna.
 #[tauri::command]
 async fn download_folder(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     folder_id: String,
     dest_path: String,
 ) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    if dest_path.starts_with("content://") {
+        let cache_file = temp_download_file(&app)?;
+        let result = match state
+            .core
+            .lock()
+            .await
+            .download_folder(folder_id, cache_file.to_string_lossy().into_owned())
+            .await
+            .map_err(err)
+        {
+            Ok(_) => copy_cache_to_content(&app, &cache_file, &dest_path).await,
+            Err(e) => Err(e),
+        };
+        remove_copied_cache(&cache_file);
+        return result;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = &app;
+    let dest_path = dest_path
+        .strip_prefix("file://")
+        .map(str::to_string)
+        .unwrap_or(dest_path);
     state
         .core
         .lock()
