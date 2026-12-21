@@ -17,6 +17,7 @@ pub mod crypto;
 pub mod error;
 pub mod index;
 pub mod manifest;
+pub mod zip;
 
 #[cfg(feature = "telegram")]
 pub mod drive;

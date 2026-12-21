@@ -625,6 +625,77 @@ async fn clear_previews(state: State<'_, AppState>) -> Result<(), String> {
     state.core.lock().await.clear_previews().await.map_err(err)
 }
 
+
+/// Ganti nama berkas/folder.
+/// Kontrak: `rename_entry {entryId, newName}` -> `FileEntry`.
+#[tauri::command]
+async fn rename_entry(
+    state: State<'_, AppState>,
+    entry_id: String,
+    new_name: String,
+) -> Result<FileEntry, String> {
+    state
+        .core
+        .lock()
+        .await
+        .rename_entry(entry_id, new_name)
+        .await
+        .map_err(err)
+}
+
+/// Pindah berkas/folder ke folder lain (`newParentId = null` = root).
+/// Kontrak: `move_entry {entryId, newParentId}` -> `FileEntry`.
+#[tauri::command]
+async fn move_entry(
+    state: State<'_, AppState>,
+    entry_id: String,
+    new_parent_id: Option<String>,
+) -> Result<FileEntry, String> {
+    state
+        .core
+        .lock()
+        .await
+        .move_entry(entry_id, new_parent_id)
+        .await
+        .map_err(err)
+}
+
+/// Unduh folder beserta subfoldernya sebagai satu berkas ZIP.
+/// Kontrak: `download_folder {folderId, destPath}` -> path akhir.
+#[tauri::command]
+async fn download_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+    dest_path: String,
+) -> Result<String, String> {
+    state
+        .core
+        .lock()
+        .await
+        .download_folder(folder_id, dest_path)
+        .await
+        .map_err(err)
+}
+
+/// Ganti passphrase brankas yang sedang terbuka; isi berkas tidak
+/// dienkripsi ulang. Hasil `null` = bersih, string = peringatan
+/// pembersihan dokumen lama di channel.
+/// Kontrak: `change_passphrase {currentPassphrase, newPassphrase}`.
+#[tauri::command]
+async fn change_passphrase(
+    state: State<'_, AppState>,
+    current_passphrase: String,
+    new_passphrase: String,
+) -> Result<Option<String>, String> {
+    state
+        .core
+        .lock()
+        .await
+        .change_passphrase(current_passphrase, new_passphrase)
+        .await
+        .map_err(err)
+}
+
 /// Hapus file/folder berdasarkan id.
 #[tauri::command]
 async fn delete_file(state: State<'_, AppState>, file_id: String) -> Result<(), String> {
@@ -866,6 +937,10 @@ pub fn run() {
             store_thumbnail,
             backfill_thumbnail,
             clear_previews,
+            rename_entry,
+            move_entry,
+            download_folder,
+            change_passphrase,
             delete_file,
             set_passphrase,
             passphrase_remember_status,

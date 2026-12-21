@@ -294,6 +294,60 @@ fn rewrap_entry_key(entry: &Entry, from: &Key32, to: &Key32) -> Option<Entry> {
     Some(recovered)
 }
 
+
+/// Bungkus ulang semua kunci berkas manifest dari master lama ke
+/// master baru (ganti passphrase). Berkas terlihat yang kuncinya
+/// gagal dibuka menggagalkan seluruh proses sebelum apa pun
+/// diunggah; tombstone yang kuncinya rusak dibersihkan saja karena
+/// dokumennya sudah dihapus dari channel.
+fn rewrap_manifest_keys(manifest: &Manifest, from: &Key32, to: &Key32) -> Result<Manifest> {
+    let mut next = manifest.clone();
+    for entry in &mut next.entries {
+        let Some(wrapped) = entry.wrapped_key_b64.clone() else {
+            continue;
+        };
+        match unwrap_file_key(from, &entry.id, &wrapped) {
+            Ok(file_key) => {
+                entry.wrapped_key_b64 = Some(wrap_file_key(to, &entry.id, &file_key)?);
+            }
+            Err(e) => {
+                if entry.deleted {
+                    entry.wrapped_key_b64 = None;
+                } else {
+                    return Err(Error::Crypto(format!(
+                        "kunci berkas \"{}\" tidak bisa dibungkus ulang ({e}); passphrase tidak diganti",
+                        entry.name
+                    )));
+                }
+            }
+        }
+    }
+    next.touch_for_rekey();
+    Ok(next)
+}
+
+/// Nama aman untuk satu segmen path di dalam ZIP: pemisah path dan
+/// titik-titik dibuang agar isi folder tidak bisa keluar dari folder
+/// tujuan saat ZIP dibuka aplikasi lain.
+fn zip_segment(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    if cleaned.is_empty() {
+        "tanpa-nama".to_string()
+    } else {
+        cleaned
+    }
+}
+
 impl Vault {
     /// Create a brand-new vault in the already-selected private channel.
     /// Fails if a vault header already exists in the channel (use
@@ -1236,6 +1290,196 @@ impl Vault {
         Ok(removed)
     }
 
+
+    /// Ganti passphrase brankas yang sedang terbuka tanpa mengubah
+    /// isi berkas: header baru (salt/verifier baru, vault_id sama),
+    /// semua kunci berkas dibungkus ulang ke master key baru, dan
+    /// manifest diunggah sebagai revisi baru terenkripsi master
+    /// baru. Sesudah keduanya terunggah, header lama + revisi
+    /// manifest lama dihapus dari channel agar passphrase lama
+    /// benar-benar tidak bisa membuka lagi (riwayat manifest lama
+    /// adalah jalan pemulihan, tapi juga membuka isi dengan
+    /// passphrase lama). Mengembalikan peringatan bila pembersihan
+    /// dokumen lama gagal: passphrase baru tetap berlaku, tapi
+    /// passphrase lama mungkin masih bisa membuka salinan lama di
+    /// channel sampai dibersihkan. Cadangan passphrase lama dan
+    /// passphrase tersimpan sidik jari/PIN tidak ikut berubah.
+    pub async fn change_passphrase(
+        &mut self,
+        current: &str,
+        new_passphrase: &str,
+    ) -> Result<Option<String>> {
+        let unlocked = self.header.unlock(current)?;
+        if unlocked != self.master {
+            return Err(Error::WrongPassphrase);
+        }
+        if new_passphrase == current {
+            return Err(Error::InvalidInput(
+                "passphrase baru sama dengan passphrase sekarang".into(),
+            ));
+        }
+        let (new_header, new_master) =
+            VaultHeader::create_with_vault_id(new_passphrase, self.header.vault_id.clone())?;
+        let new_manifest = rewrap_manifest_keys(&self.manifest, &self.master, &new_master)?;
+
+        // Catat dokumen lama sebelum mengunggah yang baru.
+        let old_header_id = self.header_message_id;
+        let old_manifest_ids: Vec<i32> =
+            Self::find_manifest_documents(&self.tg, &self.header.vault_id)
+                .await
+                .map(|docs| docs.into_iter().map(|(id, _)| id).collect())
+                .unwrap_or_default();
+
+        // Manifest baru dulu, header baru sesudahnya: bila terputus
+        // di tengah, header lama + revisi manifest lama masih utuh
+        // dan passphrase lama masih membuka brankas seperti semula.
+        let manifest_name =
+            manifest_document_name(&new_header.vault_id, new_manifest.revision);
+        let manifest_path = self.work_dir.join(&manifest_name);
+        std::fs::write(&manifest_path, new_manifest.encode(&new_master)?)?;
+        let new_manifest_id = self.tg.upload_document(&manifest_path, &manifest_name).await;
+        let _ = std::fs::remove_file(&manifest_path);
+        let new_manifest_id = new_manifest_id?;
+
+        let header_path = self.work_dir.join(HEADER_DOCUMENT_NAME);
+        std::fs::write(&header_path, serde_json::to_vec_pretty(&new_header)?)?;
+        let new_header_id = self
+            .tg
+            .upload_document(&header_path, HEADER_DOCUMENT_NAME)
+            .await;
+        let _ = std::fs::remove_file(&header_path);
+        let new_header_id = match new_header_id {
+            Ok(id) => id,
+            Err(e) => {
+                // Manifest baru yatim tidak dipakai header mana pun;
+                // hapus best-effort agar tidak membingungkan penemuan.
+                let _ = self.tg.delete_messages(&[new_manifest_id]).await;
+                return Err(e);
+            }
+        };
+
+        self.header = new_header;
+        self.master = new_master;
+        self.manifest = new_manifest;
+        self.header_message_id = Some(new_header_id);
+        self.manifest_message_id = Some(new_manifest_id);
+        self.index.replace_all(&self.manifest)?;
+
+        let mut stale: Vec<i32> = old_manifest_ids;
+        if let Some(id) = old_header_id {
+            if id != new_header_id {
+                stale.push(id);
+            }
+        }
+        stale.retain(|id| *id != new_manifest_id && *id != new_header_id);
+        stale.sort_unstable();
+        stale.dedup();
+        if stale.is_empty() {
+            return Ok(None);
+        }
+        match self.tg.delete_messages(&stale).await {
+            Ok(_) => Ok(None),
+            Err(e) => Ok(Some(format!(
+                "passphrase sudah diganti, tapi dokumen lama di channel gagal dibersihkan ({e}); passphrase lama mungkin masih bisa membuka salinan lama sampai channel dibersihkan"
+            ))),
+        }
+    }
+
+    /// Unduh satu folder (beserta subfolder) sebagai satu berkas
+    /// ZIP stored ke `dest`. Tiap berkas didekripsi ke salinan
+    /// sementara di folder kerja aplikasi, dimasukkan ZIP, lalu
+    /// salinannya dihapus. ZIP ditulis lewat `<dest>.part` agar
+    /// kegagalan tidak meninggalkan ZIP setengah jadi di tujuan.
+    pub async fn download_folder_zip(&mut self, folder_id: &str, dest: &Path) -> Result<()> {
+        let root = self
+            .manifest
+            .get(folder_id)
+            .filter(|e| !e.deleted && e.kind == EntryKind::Folder)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(folder_id.to_string()))?;
+
+        // Kumpulkan subpohon terlihat + path relatif di dalam ZIP.
+        let mut zip_entries: Vec<(String, Option<String>)> = Vec::new(); // (path zip, entry id berkas)
+        let mut stack: Vec<(String, String)> =
+            vec![(root.id.clone(), zip_segment(&root.name))];
+        let mut guard = 0usize;
+        while let Some((id, prefix)) = stack.pop() {
+            guard += 1;
+            if guard > 100_000 {
+                return Err(Error::Manifest("folder terlalu dalam/besar".into()));
+            }
+            zip_entries.push((format!("{prefix}/"), None));
+            let mut children: Vec<Entry> = self
+                .manifest
+                .entries
+                .iter()
+                .filter(|e| !e.deleted && e.parent_id.as_deref() == Some(id.as_str()))
+                .cloned()
+                .collect();
+            children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            for child in children {
+                let child_path = format!("{prefix}/{}", zip_segment(&child.name));
+                match child.kind {
+                    EntryKind::Folder => stack.push((child.id.clone(), child_path)),
+                    EntryKind::File => zip_entries.push((child_path, Some(child.id.clone()))),
+                }
+            }
+        }
+        let total: u64 = zip_entries
+            .iter()
+            .filter_map(|(_, id)| id.as_ref())
+            .filter_map(|id| self.manifest.get(id))
+            .map(|e| e.size)
+            .sum();
+        if total > u32::MAX as u64 {
+            return Err(Error::InvalidInput(
+                "folder ini lebih dari 4 GB; unduh berkasnya satu per satu".into(),
+            ));
+        }
+
+        let temp_dir = self
+            .work_dir
+            .join(format!("zip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir)?;
+        let result = async {
+            let mut sources: Vec<(String, Option<PathBuf>)> = Vec::new();
+            for (index, (zip_path, entry_id)) in zip_entries.iter().enumerate() {
+                match entry_id {
+                    None => sources.push((zip_path.clone(), None)),
+                    Some(id) => {
+                        let temp = temp_dir.join(format!("{index}.bin"));
+                        self.download_file(id, &temp, &|_| {}).await?;
+                        sources.push((zip_path.clone(), Some(temp)));
+                    }
+                }
+            }
+            let partial = PathBuf::from(format!("{}.part", dest.display()));
+            let write_result = (|| -> Result<()> {
+                let refs: Vec<(String, Option<&Path>)> = sources
+                    .iter()
+                    .map(|(name, path)| (name.clone(), path.as_deref()))
+                    .collect();
+                let mut out = std::io::BufWriter::new(File::create(&partial)?);
+                crate::zip::write_stored_zip(&mut out, &refs)?;
+                out.flush()?;
+                Ok(())
+            })();
+            match write_result {
+                Ok(()) => {
+                    std::fs::rename(&partial, dest)?;
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&partial);
+                    Err(e)
+                }
+            }
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        result
+    }
+
     pub fn header_message_id(&self) -> Option<i32> {
         self.header_message_id
     }
@@ -1249,6 +1493,41 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::crypto::random_key;
+
+
+    #[test]
+    fn rewrap_manifest_keys_moves_to_new_master() {
+        // Ganti passphrase: kunci berkas sama, bungkusnya pindah ke
+        // master baru; master lama tidak lagi membuka manifest baru.
+        let old_master = random_key();
+        let new_master = random_key();
+        let file_key = random_key();
+        let mut manifest = Manifest::new("vault-1");
+        let mut file = Entry::new_file("rahasia.pdf", None, 10, None);
+        file.wrapped_key_b64 = Some(wrap_file_key(&old_master, &file.id, &file_key).unwrap());
+        let file_id = file.id.clone();
+        manifest.add(file).unwrap();
+        let revision_before = manifest.revision;
+
+        let next = rewrap_manifest_keys(&manifest, &old_master, &new_master).unwrap();
+        assert_eq!(next.revision, revision_before + 1);
+        let wrapped = next.get(&file_id).unwrap().wrapped_key_b64.as_deref().unwrap();
+        assert_eq!(unwrap_file_key(&new_master, &file_id, wrapped).unwrap(), file_key);
+        assert!(unwrap_file_key(&old_master, &file_id, wrapped).is_err());
+        let blob = next.encode(&new_master).unwrap();
+        assert!(Manifest::decode(&new_master, "vault-1", &blob).is_ok());
+        assert!(Manifest::decode(&old_master, "vault-1", &blob).is_err());
+        // Master asal yang salah menggagalkan sebelum apa pun berubah.
+        assert!(rewrap_manifest_keys(&manifest, &new_master, &old_master).is_err());
+    }
+
+    #[test]
+    fn zip_segment_strips_path_separators() {
+        assert_eq!(zip_segment("../jahat"), "_jahat");
+        assert_eq!(zip_segment("a/b\\c"), "a_b_c");
+        assert_eq!(zip_segment("..."), "tanpa-nama");
+        assert_eq!(zip_segment("Foto Liburan"), "Foto Liburan");
+    }
 
     #[test]
     fn empty_header_and_manifest_mean_new_vault_not_eof_error() {

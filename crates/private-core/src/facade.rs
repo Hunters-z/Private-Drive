@@ -34,9 +34,12 @@
 //!
 //! Reset brankas (`reset_vault`, konfirmasi ketik `RESET`) membuat
 //! header + manifest baru dan menghapus yang lama; berkas lama tidak
-//! bisa dibuka lagi. Belum ada: ganti passphrase vault yang sudah ada,
-//! rename/move/search dari shell (core vault mendukung rename/move,
-//! belum diekspos). Reset total = hapus data aplikasi.
+//! bisa dibuka lagi. Ganti passphrase (`change_passphrase`) membungkus
+//! ulang kunci berkas + manifest ke master key baru tanpa mengubah
+//! isi berkas, lalu menghapus header/manifest lama dari channel.
+//! Rename/move berkas+folder dan unduh folder sebagai ZIP diekspos
+//! ke shell; pencarian berjalan di frontend atas daftar rekursif
+//! yang sudah termuat. Reset total = hapus data aplikasi.
 
 use crate::drive::{Progress, Vault};
 use crate::error::{Error, Result};
@@ -996,7 +999,7 @@ impl PrivateCore {
                 return Ok(());
             }
             return Err(Error::InvalidInput(
-                "vault sudah terbuka dan ganti passphrase belum didukung".into(),
+                "brankas sudah terbuka; ganti passphrase lewat Pengaturan > Brankas".into(),
             ));
         }
 
@@ -1735,6 +1738,92 @@ impl PrivateCore {
     pub async fn clear_previews(&mut self) -> Result<()> {
         self.wipe_previews();
         Ok(())
+    }
+
+
+    /// Ganti passphrase brankas yang sedang terbuka. Passphrase
+    /// sekarang wajib cocok; isi berkas tidak dienkripsi ulang,
+    /// hanya kunci berkas + manifest dibungkus ulang. Mengembalikan
+    /// peringatan pembersihan dokumen lama bila ada. Passphrase
+    /// tersimpan sidik jari/PIN dan cadangan lama tidak ikut
+    /// berubah — frontend wajib memperbaruinya/menonaktifkannya.
+    pub async fn change_passphrase(
+        &mut self,
+        current_passphrase: String,
+        new_passphrase: String,
+    ) -> Result<Option<String>> {
+        let current = current_passphrase.trim().to_string();
+        let new_passphrase = new_passphrase.trim().to_string();
+        if new_passphrase.chars().count() < 8 {
+            return Err(Error::InvalidInput(
+                "passphrase baru minimal 8 karakter; frasa panjang lebih baik".into(),
+            ));
+        }
+        if self.passphrase.as_deref() != Some(current.as_str()) {
+            return Err(Error::WrongPassphrase);
+        }
+        let vault = self.vault_mut()?;
+        let warning = vault.change_passphrase(&current, &new_passphrase).await?;
+        self.passphrase = Some(new_passphrase);
+        self.remember_open_vault();
+        Ok(warning)
+    }
+
+    /// Ganti nama berkas/folder. Nama bentrok di folder yang sama
+    /// ditolak; isi dan kunci berkas tidak berubah.
+    pub async fn rename_entry(
+        &mut self,
+        entry_id: String,
+        new_name: String,
+    ) -> Result<FileEntry> {
+        let vault = self.vault_mut()?;
+        vault.rename(&entry_id, new_name.trim()).await?;
+        let entry = Self::entry_or_err(vault, &entry_id);
+        self.remember_open_vault();
+        entry
+    }
+
+    /// Pindah berkas/folder ke folder lain (`None` = root). Folder
+    /// tidak bisa dipindah ke dirinya/subfoldernya, nama bentrok di
+    /// tujuan ditolak.
+    pub async fn move_entry(
+        &mut self,
+        entry_id: String,
+        new_parent_id: Option<String>,
+    ) -> Result<FileEntry> {
+        let vault = self.vault_mut()?;
+        vault.move_to(&entry_id, new_parent_id).await?;
+        let entry = Self::entry_or_err(vault, &entry_id);
+        self.remember_open_vault();
+        entry
+    }
+
+    /// Unduh folder beserta subfoldernya sebagai satu berkas ZIP
+    /// ke `dest_path` (path dari dialog simpan). Mengembalikan
+    /// path akhir.
+    pub async fn download_folder(
+        &mut self,
+        folder_id: String,
+        dest_path: String,
+    ) -> Result<String> {
+        let vault = self.vault_mut()?;
+        let entry = Self::entry_or_err(vault, &folder_id)?;
+        if !entry.is_folder {
+            return Err(Error::InvalidInput(
+                "hanya folder yang bisa diunduh sebagai ZIP".into(),
+            ));
+        }
+        let mut dest = PathBuf::from(&dest_path);
+        if dest.is_dir() {
+            dest.push(format!("{}.zip", entry.name));
+        }
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        vault.download_folder_zip(&folder_id, &dest).await?;
+        Ok(dest.to_string_lossy().into_owned())
     }
 
     /// Hapus file, atau folder beserta seluruh isinya (tombstone di

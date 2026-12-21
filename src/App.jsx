@@ -33,6 +33,10 @@ import incognitoIcon from './assets/incognito.png';
  *   store_thumbnail   { fileId, dataBase64 } (backfill thumbnail berkas lama)
  *   backfill_thumbnail { fileId } -> bool (buat thumbnail berkas lama otomatis)
  *   clear_previews    {} (hapus salinan preview sementara)
+ *   rename_entry      { entryId, newName } -> FileEntry
+ *   move_entry        { entryId, newParentId: string | null } -> FileEntry
+ *   download_folder   { folderId, destPath } -> path akhir (ZIP)
+ *   change_passphrase { currentPassphrase, newPassphrase } -> peringatan|null
  *   delete_file       { fileId: string }
  *   list_accounts     {} -> { accounts: AccountInfo[], activeId }
  *   add_account       { label: string | null } -> AccountsState (akun baru aktif)
@@ -298,6 +302,7 @@ const ICON_PATHS = {
   bell: 'M6 16v-5a6 6 0 1 1 12 0v5l1.5 3h-15L6 16zM10 21a2.2 2.2 0 0 0 4 0',
   minus: 'M5 12h14',
   edit: 'M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5L17 3z',
+  move: 'M12 3v18M3 12h18M12 3l-3 3m3-3 3 3M12 21l-3-3m3 3 3-3M3 12l3-3M3 12l3 3M21 12l-3-3m3 3-3 3',
   camera: 'M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1zM12 16a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z',
 };
 
@@ -862,6 +867,9 @@ export default function App() {
   const [rememberInput, setRememberInput] = useState('');
   const rememberAutoTriedRef = useRef(false);
   const demoRememberRef = useRef({});
+  const [changeCurrent, setChangeCurrent] = useState('');
+  const [changeNew, setChangeNew] = useState('');
+  const [changeConfirm, setChangeConfirm] = useState('');
   const [backupPassword, setBackupPassword] = useState('');
   const [backupPasswordConfirm, setBackupPasswordConfirm] = useState('');
   const [recoveryOpen, setRecoveryOpen] = useState(false);
@@ -920,6 +928,9 @@ export default function App() {
   const [modal, setModal] = useState(null); // 'folder' | 'delete' | null
   const [newFolderName, setNewFolderName] = useState('');
   const [fileToDelete, setFileToDelete] = useState(null);
+  const [entryAction, setEntryAction] = useState(null); // entri rename/pindah
+  const [renameInput, setRenameInput] = useState('');
+  const [moveTargetId, setMoveTargetId] = useState('root');
   const [tab, setTab] = useState('berkas'); // berkas | transfer | pengaturan
   const [selectedIds, setSelectedIds] = useState([]);
   const [menuId, setMenuId] = useState(null);
@@ -1054,6 +1065,7 @@ export default function App() {
     } else if (state.modal) {
       setModal(null);
       setFileToDelete(null);
+      setEntryAction(null);
       setAccountToRemove(null);
     } else if (state.fabOpen) {
       setFabOpen(false);
@@ -1709,6 +1721,51 @@ export default function App() {
       showNotice('Cadangan terenkripsi tersimpan. Simpan berkas dan kata sandi cadangannya terpisah.');
     } catch (err) {
       setError(`Gagal membuat cadangan: ${err?.message || err}`);
+    } finally { setBusy(false); }
+  }
+
+  async function handleChangePassphrase(event) {
+    event.preventDefault();
+    if (changeNew.trim().length < 8) { setError('Passphrase baru minimal 8 karakter.'); return; }
+    if (changeNew !== changeConfirm) { setError('Konfirmasi passphrase baru tidak sama.'); return; }
+    if (changeNew.trim() === changeCurrent.trim()) { setError('Passphrase baru sama dengan passphrase sekarang.'); return; }
+    setBusy(true); setError('');
+    try {
+      let warning = null;
+      if (!demo) {
+        warning = await callBackend('change_passphrase', {
+          currentPassphrase: changeCurrent,
+          newPassphrase: changeNew,
+        });
+      } else if (demoRememberRef.current[activeAccountId]) {
+        demoRememberRef.current[activeAccountId] = changeNew.trim();
+      }
+      // Passphrase tersimpan sidik jari/PIN masih yang lama: perbarui
+      // sekarang (sidik jari/PIN sekali), atau matikan bila gagal agar
+      // tidak membuka dengan passphrase lama yang sudah tidak berlaku.
+      let rememberNote = '';
+      if (!demo && rememberStatus.stored) {
+        try {
+          await storeRememberedPassphrase(changeNew.trim());
+          rememberNote = ' Ingat passphrase diperbarui.';
+        } catch {
+          try {
+            await callBackend('passphrase_remember_clear', { accountId: activeAccountId });
+          } catch { /* tetap laporkan di bawah */ }
+          setRememberStatus((current) => ({ ...current, stored: false }));
+          setRememberChecked(false);
+          rememberNote = ' Ingat passphrase dimatikan karena gagal diperbarui; aktifkan lagi di Pengaturan.';
+        }
+      }
+      setChangeCurrent(''); setChangeNew(''); setChangeConfirm('');
+      setModal(null);
+      showNotice(
+        warning
+          ? `Passphrase diganti, tapi: ${warning}`
+          : `Passphrase diganti. Isi berkas tetap sama; cadangan passphrase lama tidak berlaku lagi, buat cadangan baru.${rememberNote}`,
+      );
+    } catch (err) {
+      setError(`Gagal mengganti passphrase: ${err?.message || err}`);
     } finally { setBusy(false); }
   }
 
@@ -2697,6 +2754,120 @@ export default function App() {
     // backend membuangnya saat brankas dikunci/ganti akun.
   }
 
+  function openRename(entry) {
+    setMenuId(null);
+    setError('');
+    setEntryAction(entry);
+    setRenameInput(entry.name);
+    setModal('rename');
+  }
+
+  async function handleRename(event) {
+    event.preventDefault();
+    if (!entryAction) return;
+    const name = renameInput.trim();
+    if (!name || name.includes('/') || name.includes('\\')) {
+      setError('Nama tidak boleh kosong atau mengandung / atau \\.');
+      return;
+    }
+    const parentId = entryAction.kind === 'folder'
+      ? (entryAction.parentId ?? null)
+      : (entryAction.folderId ?? null);
+    const clash = [...folders, ...files].some((item) =>
+      item.id !== entryAction.id &&
+      (item.kind === 'folder' ? (item.parentId ?? null) : (item.folderId ?? null)) === parentId &&
+      item.name.toLowerCase() === name.toLowerCase());
+    if (clash) { setError(`Nama "${name}" sudah ada di folder ini.`); return; }
+    setBusy(true); setError('');
+    try {
+      if (!demo) {
+        await callBackend('rename_entry', { entryId: entryAction.id, newName: name });
+        await loadLibrary();
+      } else if (entryAction.kind === 'folder') {
+        setFolders((current) => current.map((f) => (f.id === entryAction.id ? { ...f, name } : f)));
+      } else {
+        setFiles((current) => current.map((f) => (f.id === entryAction.id ? { ...f, name } : f)));
+      }
+      setModal(null); setEntryAction(null);
+      showNotice(`Nama diganti jadi "${name}".`);
+    } catch (err) {
+      setError(`Gagal mengganti nama: ${err?.message || err}`);
+    } finally { setBusy(false); }
+  }
+
+  function folderDescendantIds(folderId) {
+    const out = new Set([folderId]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const folder of folders) {
+        if (folder.parentId && out.has(folder.parentId) && !out.has(folder.id)) {
+          out.add(folder.id); grew = true;
+        }
+      }
+    }
+    return out;
+  }
+
+  function openMove(entry) {
+    setMenuId(null);
+    setError('');
+    setEntryAction(entry);
+    const parentId = entry.kind === 'folder' ? entry.parentId : entry.folderId;
+    setMoveTargetId(parentId || 'root');
+    setModal('move');
+  }
+
+  async function handleMove(event) {
+    event.preventDefault();
+    if (!entryAction) return;
+    const newParentId = moveTargetId === 'root' ? null : moveTargetId;
+    setBusy(true); setError('');
+    try {
+      if (!demo) {
+        await callBackend('move_entry', { entryId: entryAction.id, newParentId });
+        await loadLibrary();
+      } else if (entryAction.kind === 'folder') {
+        setFolders((current) => current.map((f) => (f.id === entryAction.id ? { ...f, parentId: newParentId } : f)));
+      } else {
+        setFiles((current) => current.map((f) => (f.id === entryAction.id ? { ...f, folderId: newParentId } : f)));
+      }
+      const targetName = newParentId ? folderNameById(newParentId) : 'Berkas';
+      setModal(null); setEntryAction(null); setSelectedIds([]);
+      showNotice(`"${entryAction.name}" dipindah ke ${targetName}.`);
+    } catch (err) {
+      setError(`Gagal memindah: ${err?.message || err}`);
+    } finally { setBusy(false); }
+  }
+
+  async function handleDownloadFolder(folder) {
+    setMenuId(null);
+    const ids = folderDescendantIds(folder.id);
+    const size = files.filter((f) => ids.has(f.folderId)).reduce((sum, f) => sum + (Number(f.size) || 0), 0);
+    if (demo) {
+      const id = addTransfer(`${folder.name}.zip`, 'unduh', size);
+      simulateTransfer(id, () => showNotice(`Ini demo, jadi folder "${folder.name}" tidak diunduh.`));
+      return;
+    }
+    let destPath;
+    try {
+      destPath = await saveDialog({ defaultPath: `${folder.name}.zip`, title: 'Simpan ZIP folder' });
+    } catch (err) {
+      setError(`Gagal membuka dialog simpan: ${err?.message || err}`);
+      return;
+    }
+    if (!destPath) return;
+    const id = addTransfer(`${folder.name}.zip`, 'unduh', size);
+    try {
+      const savedPath = await callBackend('download_folder', { folderId: folder.id, destPath });
+      updateTransfer(id, { progress: 100, doneBytes: size, status: 'selesai' });
+      showNotice(`ZIP folder tersimpan di: ${savedPath || destPath}`);
+    } catch (err) {
+      updateTransfer(id, { status: 'gagal' });
+      setError(`Gagal mengunduh folder "${folder.name}": ${err?.message || err}`);
+    }
+  }
+
   async function handleDelete() {
     if (!fileToDelete) return;
     const target = fileToDelete;
@@ -2706,6 +2877,11 @@ export default function App() {
       if (!demo) {
         await callBackend('delete_file', { fileId: target.id });
         await loadLibrary();
+      } else if (target.kind === 'folder') {
+        const ids = folderDescendantIds(target.id);
+        setFolders((current) => current.filter((folder) => !ids.has(folder.id)));
+        setFiles((current) => current.filter((file) => !ids.has(file.folderId)));
+        if (ids.has(activeFolder)) setActiveFolder('all');
       } else {
         setFiles((current) => current.filter((file) => file.id !== target.id));
       }
@@ -3349,39 +3525,45 @@ export default function App() {
           <button type="button" onClick={() => openFolder(entry.id)}>
             <Icon name="folder" size={17} /> Buka folder
           </button>
-        ) : (
-          <>
-            {previewKind(entry) ? (
-              <button type="button" onClick={() => openPreview(entry)}>
-                <Icon name="eye" size={17} /> Lihat
-              </button>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => {
-                setMenuId(null);
-                handleDownload(entry);
-              }}
-            >
-              <Icon name="download" size={17} /> Unduh
-            </button>
-            <button type="button" onClick={() => toggleSelect(entry.id)}>
-              <Icon name="check" size={17} />
-              {selectedIds.includes(entry.id) ? 'Batalkan pilihan' : 'Pilih berkas'}
-            </button>
-            <button
-              type="button"
-              className="danger"
-              onClick={() => {
-                setMenuId(null);
-                setFileToDelete(entry);
-                setModal('delete');
-              }}
-            >
-              <Icon name="trash" size={17} /> Hapus
-            </button>
-          </>
-        )}
+        ) : previewKind(entry) ? (
+          <button type="button" onClick={() => openPreview(entry)}>
+            <Icon name="eye" size={17} /> Lihat
+          </button>
+        ) : null}
+        <button
+          type="button"
+          onClick={() => {
+            setMenuId(null);
+            if (entry.kind === 'folder') handleDownloadFolder(entry);
+            else handleDownload(entry);
+          }}
+        >
+          <Icon name="download" size={17} />
+          {entry.kind === 'folder' ? 'Unduh folder sebagai ZIP' : 'Unduh berkas'}
+        </button>
+        <button type="button" onClick={() => openRename(entry)}>
+          <Icon name="edit" size={17} /> Ganti nama
+        </button>
+        <button type="button" onClick={() => openMove(entry)}>
+          <Icon name="move" size={17} /> Pindah ke…
+        </button>
+        {entry.kind !== 'folder' ? (
+          <button type="button" onClick={() => toggleSelect(entry.id)}>
+            <Icon name="check" size={17} />
+            {selectedIds.includes(entry.id) ? 'Batalkan pilihan' : 'Pilih berkas'}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="danger"
+          onClick={() => {
+            setMenuId(null);
+            setFileToDelete(entry);
+            setModal('delete');
+          }}
+        >
+          <Icon name="trash" size={17} /> Hapus
+        </button>
       </span>
     );
   }
@@ -4183,6 +4365,19 @@ export default function App() {
               <button
                 type="button"
                 className="settings-row button-row"
+                disabled={busy}
+                onClick={() => { setError(''); setModal('change-passphrase'); }}
+              >
+                <span className="entry-icon doc"><Icon name="lock" size={22} /></span>
+                <span className="settings-text">
+                  <strong>Ganti passphrase</strong>
+                  <small>Isi berkas tetap sama. Cadangan lama tidak berlaku lagi sesudah diganti.</small>
+                </span>
+                <Icon name="chevronRight" size={18} />
+              </button>
+              <button
+                type="button"
+                className="settings-row button-row"
                 disabled={busy || !rememberStatus.stored}
                 onClick={() => { setError(''); setModal('passphrase-backup'); }}
               >
@@ -4638,6 +4833,121 @@ export default function App() {
         </div>
       ) : null}
 
+      {modal === 'rename' && entryAction ? (
+        <div className="modal-backdrop" role="presentation">
+          <form className="modal" onSubmit={handleRename} aria-label="Ganti nama">
+            <div className="modal-heading">
+              <h2>Ganti nama</h2>
+              <button type="button" className="icon-button" onClick={() => { setModal(null); setEntryAction(null); }} aria-label="Tutup">
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+            <div className="field">
+              <label htmlFor="rename-input">Nama baru</label>
+              <input
+                id="rename-input"
+                autoFocus
+                value={renameInput}
+                onChange={(event) => setRenameInput(event.target.value)}
+              />
+            </div>
+            <div className="modal-actions">
+              <button type="button" className="button button-secondary" onClick={() => { setModal(null); setEntryAction(null); }}>Batal</button>
+              <button type="submit" className="button button-primary" disabled={busy}>
+                {busy ? 'Menyimpan…' : 'Simpan nama'}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {modal === 'move' && entryAction ? (
+        <div className="modal-backdrop" role="presentation">
+          <form className="modal" onSubmit={handleMove} aria-label="Pindah ke folder">
+            <div className="modal-heading">
+              <h2>Pindah ke…</h2>
+              <button type="button" className="icon-button" onClick={() => { setModal(null); setEntryAction(null); }} aria-label="Tutup">
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <p>Pilih folder tujuan untuk “{entryAction.name}”.</p>
+            {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+            <div className="move-list" role="radiogroup" aria-label="Folder tujuan">
+              {[{ id: 'root', name: 'Berkas (paling atas)' },
+                ...folders
+                  .filter((folder) => entryAction.kind !== 'folder' || !folderDescendantIds(entryAction.id).has(folder.id))
+                  .sort((a, b) => a.name.localeCompare(b.name, 'id')),
+              ].map((folder) => (
+                <button
+                  type="button"
+                  key={folder.id}
+                  role="radio"
+                  aria-checked={moveTargetId === folder.id}
+                  className={moveTargetId === folder.id ? 'move-option active' : 'move-option'}
+                  onClick={() => setMoveTargetId(folder.id)}
+                >
+                  <Icon name="folder" size={18} />
+                  <span>{folder.name}</span>
+                  {moveTargetId === folder.id ? <Icon name="check" size={17} /> : null}
+                </button>
+              ))}
+            </div>
+            <div className="modal-actions">
+              <button type="button" className="button button-secondary" onClick={() => { setModal(null); setEntryAction(null); }}>Batal</button>
+              <button type="submit" className="button button-primary" disabled={busy}>
+                {busy ? 'Memindah…' : 'Pindah'}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {modal === 'change-passphrase' ? (
+        <div className="modal-backdrop" role="presentation">
+          <form className="modal" onSubmit={handleChangePassphrase} aria-label="Ganti passphrase">
+            <div className="modal-heading">
+              <h2>Ganti passphrase</h2>
+              <button type="button" className="icon-button" onClick={() => setModal(null)} aria-label="Tutup">
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <p>
+              Isi berkas tetap sama dan tidak dienkripsi ulang. Sesudah diganti,
+              passphrase lama dan cadangan passphrase lama tidak berlaku lagi;
+              buat cadangan baru. Ingat passphrase di HP ini diperbarui sesudahnya
+              dengan sidik jari/PIN bila sedang aktif.
+              {demo ? ' Ini demo lokal, tidak ada brankas asli yang berubah.' : ''}
+            </p>
+            {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+            {passwordField({
+              id: 'change-current', label: 'Passphrase sekarang', value: changeCurrent,
+              onChange: setChangeCurrent, show: showPassphrase,
+              onToggle: () => setShowPassphrase((value) => !value),
+              autoComplete: 'current-password', placeholder: 'Passphrase yang membuka brankas ini',
+            })}
+            {passwordField({
+              id: 'change-new', label: 'Passphrase baru', value: changeNew,
+              onChange: setChangeNew, show: showPassphrase,
+              onToggle: () => setShowPassphrase((value) => !value),
+              autoComplete: 'new-password', placeholder: 'Minimal 8 karakter, frasa panjang lebih baik',
+            })}
+            {passwordField({
+              id: 'change-confirm', label: 'Ulangi passphrase baru', value: changeConfirm,
+              onChange: setChangeConfirm, show: showPassphrase,
+              onToggle: () => setShowPassphrase((value) => !value),
+              autoComplete: 'new-password', placeholder: 'Ketik ulang passphrase baru',
+            })}
+            <div className="modal-actions">
+              <button type="button" className="button button-secondary" onClick={() => setModal(null)}>Batal</button>
+              <button type="submit" className="button button-primary" disabled={busy}>
+                {busy ? 'Mengganti…' : 'Ganti passphrase'}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
       {modal === 'folder' ? (
         <div className="modal-backdrop" role="presentation">
           <form className="modal" onSubmit={handleCreateFolder} aria-label="Buat folder virtual">
@@ -4683,7 +4993,7 @@ export default function App() {
         <div className="modal-backdrop" role="presentation">
           <div className="modal" role="alertdialog" aria-label="Hapus berkas">
             <div className="modal-heading">
-              <h2>Hapus berkas ini?</h2>
+              <h2>{fileToDelete.kind === 'folder' ? 'Hapus folder ini?' : 'Hapus berkas ini?'}</h2>
               <button
                 type="button"
                 className="icon-button"
@@ -4694,9 +5004,10 @@ export default function App() {
               </button>
             </div>
             <p>
-              “{fileToDelete.name}” ({formatBytes(fileToDelete.size)}) akan dihapus
-              {demo ? ' dari daftar demo' : ' dari penyimpanan'}. Tindakan ini tidak
-              bisa dibatalkan.
+              {fileToDelete.kind === 'folder'
+                ? `“${fileToDelete.name}” beserta seluruh isi dan subfoldernya akan dihapus${demo ? ' dari daftar demo' : ' dari penyimpanan'}.`
+                : `“${fileToDelete.name}” (${formatBytes(fileToDelete.size)}) akan dihapus${demo ? ' dari daftar demo' : ' dari penyimpanan'}.`}
+              {' '}Tindakan ini tidak bisa dibatalkan.
             </p>
             <div className="modal-actions">
               <button type="button" className="button button-secondary" onClick={() => setModal(null)}>
@@ -4708,7 +5019,7 @@ export default function App() {
                 onClick={handleDelete}
                 disabled={busy}
               >
-                {busy ? 'Menghapus…' : 'Hapus berkas'}
+                {busy ? 'Menghapus…' : fileToDelete.kind === 'folder' ? 'Hapus folder' : 'Hapus berkas'}
               </button>
             </div>
           </div>

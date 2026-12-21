@@ -57,6 +57,13 @@ pub struct VaultHeader {
 impl VaultHeader {
     /// Create a fresh vault header and return it with the derived master key.
     pub fn create(passphrase: &str) -> Result<(Self, Key32)> {
+        Self::create_with_vault_id(passphrase, uuid::Uuid::new_v4().to_string())
+    }
+
+    /// Header baru untuk vault yang sama (ganti passphrase): salt dan
+    /// verifier baru, `vault_id` tetap agar nama dokumen manifest
+    /// tidak berubah. Master key hasil berbeda dari header lama.
+    pub fn create_with_vault_id(passphrase: &str, vault_id: String) -> Result<(Self, Key32)> {
         let mut salt = [0u8; SALT_LEN];
         OsRng.fill_bytes(&mut salt);
         // OWASP-ish Argon2id defaults: 64 MiB, t=3, p=1.
@@ -66,7 +73,7 @@ impl VaultHeader {
         Ok((
             Self {
                 version: 1,
-                vault_id: uuid::Uuid::new_v4().to_string(),
+                vault_id,
                 kdf: KdfKind::Argon2id,
                 salt_b64: B64.encode(salt),
                 argon2_m_cost_kib: m_cost,

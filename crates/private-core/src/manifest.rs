@@ -140,6 +140,12 @@ impl Manifest {
         self.touch();
     }
 
+    /// Naikkan revisi sesudah ganti passphrase (manifest dibungkus
+    /// ulang ke master key baru, isi entri tidak berubah).
+    pub fn touch_for_rekey(&mut self) {
+        self.touch();
+    }
+
     pub fn get(&self, id: &str) -> Option<&Entry> {
         self.entries.iter().find(|e| e.id == id)
     }
@@ -192,12 +198,33 @@ impl Manifest {
     }
 
     pub fn rename(&mut self, id: &str, new_name: &str) -> Result<()> {
-        if new_name.trim().is_empty() || new_name.contains('/') {
-            return Err(Error::InvalidInput("invalid entry name".into()));
+        let new_name = new_name.trim();
+        if new_name.is_empty()
+            || new_name.contains('/')
+            || new_name.contains('\\')
+            || new_name.chars().any(|c| c.is_control())
+        {
+            return Err(Error::InvalidInput(
+                "nama tidak boleh kosong atau mengandung / \\".into(),
+            ));
         }
-        let e = self
-            .get_mut(id)
+        let parent_id = self
+            .get(id)
+            .filter(|e| !e.deleted)
+            .map(|e| e.parent_id.clone())
             .ok_or_else(|| Error::NotFound(id.to_string()))?;
+        let clash = self.entries.iter().any(|e| {
+            e.id != id
+                && !e.deleted
+                && e.parent_id == parent_id
+                && e.name.eq_ignore_ascii_case(new_name)
+        });
+        if clash {
+            return Err(Error::InvalidInput(format!(
+                "nama \"{new_name}\" sudah ada di folder ini"
+            )));
+        }
+        let e = self.get_mut(id).expect("entri ada");
         e.name = new_name.to_string();
         e.modified_at = now_unix();
         self.touch();
@@ -222,9 +249,26 @@ impl Manifest {
                 _ => return Err(Error::InvalidInput("target folder does not exist".into())),
             }
         }
-        let e = self
-            .get_mut(id)
+        let (name, old_parent) = self
+            .get(id)
+            .filter(|e| !e.deleted)
+            .map(|e| (e.name.clone(), e.parent_id.clone()))
             .ok_or_else(|| Error::NotFound(id.to_string()))?;
+        if old_parent == new_parent {
+            return Ok(());
+        }
+        let clash = self.entries.iter().any(|e| {
+            e.id != id
+                && !e.deleted
+                && e.parent_id == new_parent
+                && e.name.eq_ignore_ascii_case(&name)
+        });
+        if clash {
+            return Err(Error::InvalidInput(format!(
+                "nama \"{name}\" sudah ada di folder tujuan"
+            )));
+        }
+        let e = self.get_mut(id).expect("entri ada");
         e.parent_id = new_parent;
         e.modified_at = now_unix();
         self.touch();
@@ -470,6 +514,31 @@ mod tests {
         assert_eq!(m.children(Some(&fid))[0].name, "rahasia.pdf");
         let dup = Entry::new_file("RAHASIA.pdf", Some(fid), 1, None);
         assert!(m.add(dup).is_err());
+    }
+
+    #[test]
+    fn rename_and_move_reject_name_clash() {
+        let (mut m, fid, file_id) = sample();
+        let other = Entry::new_file("lain.pdf", Some(fid.clone()), 1, None);
+        let other_id = other.id.clone();
+        m.add(other).unwrap();
+        // Rename ke nama yang sudah ada (beda huruf besar) ditolak,
+        // nama lama tidak berubah.
+        assert!(m.rename(&file_id, "LAIN.pdf").is_err());
+        assert_eq!(m.get(&file_id).unwrap().name, "rahasia.pdf");
+        assert!(m.rename(&file_id, "  baru.pdf  ").is_ok());
+        assert_eq!(m.get(&file_id).unwrap().name, "baru.pdf");
+        // Pindah ke folder berisi nama sama ditolak.
+        let dest = Entry::new_folder("Tujuan", None);
+        let dest_id = dest.id.clone();
+        m.add(dest).unwrap();
+        let clash = Entry::new_file("baru.pdf", Some(dest_id.clone()), 1, None);
+        m.add(clash).unwrap();
+        assert!(m.move_to(&file_id, Some(dest_id.clone())).is_err());
+        assert_eq!(m.get(&file_id).unwrap().parent_id.as_deref(), Some(fid.as_str()));
+        // Pindah yang sah + pindah ke tempat yang sama (no-op).
+        assert!(m.move_to(&other_id, Some(dest_id.clone())).is_ok());
+        assert!(m.move_to(&other_id, Some(dest_id)).is_ok());
     }
 
     #[test]

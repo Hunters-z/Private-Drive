@@ -1839,10 +1839,10 @@ html,body{background:var(--page);color:var(--text)}
 /* Halaman/tab: judul, toolbar, dan isi naik memudar berurutan
    tiap tab dibuka atau folder berganti. */
 .fm-page,.breadcrumb,.fm-heading,.fm-toolbar{
-  animation:private-rise-in 420ms cubic-bezier(.22,1,.36,1) both}
+  animation:private-rise-in 420ms cubic-bezier(.22,1,.36,1) backwards}
 .fm-heading{animation-delay:40ms}
 .fm-toolbar{animation-delay:80ms}
-.home-hero>*{animation:private-rise-in 460ms cubic-bezier(.22,1,.36,1) both}
+.home-hero>*{animation:private-rise-in 460ms cubic-bezier(.22,1,.36,1) backwards}
 .home-hero>*:nth-child(2){animation-delay:60ms}
 .home-hero>*:nth-child(3){animation-delay:120ms}
 .home-hero>*:nth-child(4){animation-delay:180ms}
@@ -1864,7 +1864,7 @@ html,body{background:var(--page);color:var(--text)}
 .home-folders>.home-folder,.category-chips>.category-chip,
 .settings-list>.settings-row,.transfer-list>.transfer-item,
 .notif-list>li,.auth-form>*{
-  animation:private-rise-in 440ms cubic-bezier(.22,1,.36,1) both}
+  animation:private-rise-in 440ms cubic-bezier(.22,1,.36,1) backwards}
 .entry-list>.entry-row:nth-child(2),.entry-grid>.entry-card:nth-child(2),
 .home-folders>.home-folder:nth-child(2),.category-chips>.category-chip:nth-child(2),
 .settings-list>.settings-row:nth-child(2),.transfer-list>.transfer-item:nth-child(2),
@@ -1923,7 +1923,7 @@ html,body{background:var(--page);color:var(--text)}
 /* Pemberitahuan turun memudar; keadaan kosong ikonnya melayang
    pelan; langkah login terisi membesar dari kiri. */
 .alert{animation:private-rise-in 340ms cubic-bezier(.22,1,.36,1) both}
-.empty-state{animation:private-rise-in 440ms cubic-bezier(.22,1,.36,1) both}
+.empty-state{animation:private-rise-in 440ms cubic-bezier(.22,1,.36,1) backwards}
 .empty-state>svg{animation:private-float 2.8s ease-in-out infinite}
 .step-track .step{transform-origin:left;transition:background-color 300ms ease}
 .step-track .step.done{animation:private-rise-in 420ms ease both}
@@ -1988,3 +1988,15 @@ html,body{background:var(--page);color:var(--text)}
   .bottom-nav-plus.open,.bottom-nav-plus.open::after{animation:none !important}
   .bottom-nav-plus:active:not(:disabled){scale:1}
 }
+
+/* Pilihan folder tujuan saat memindah berkas/folder. */
+.move-list{display:flex;flex-direction:column;gap:6px;max-height:42vh;overflow:auto;margin-top:6px}
+.move-option{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:12px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--bg);color:inherit;font-size:15px;font-weight:500}
+.move-option span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.move-option.active{border-color:var(--accent);background:var(--surface-hover)}
+
+/* Menu titik tiga file/folder adalah bottom sheet fixed di dalam
+   baris/kartu beranimasi stagger. Naikkan stacking baris/kartu yang
+   menunya terbuka agar sheet tidak tertutup bagian sesudahnya. */
+.entry-list:has(.entry-menu),.entry-grid:has(.entry-menu){position:relative;z-index:60}
+.entry-row:has(.entry-menu),.entry-card:has(.entry-menu){z-index:60}
