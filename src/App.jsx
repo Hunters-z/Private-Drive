@@ -18,6 +18,7 @@ import incognitoIcon from './assets/incognito.png';
  *   passphrase_remember_store  { accountId, passphrase } (Keystore+sidik jari/PIN)
  *   passphrase_remember_unlock { accountId } -> passphrase tersimpan
  *   passphrase_remember_clear  { accountId } (matikan ingat passphrase)
+ *   write_passphrase_backup { destPath, contents } (cadangan terenkripsi)
  *   reset_vault       { confirmation, newPassphrase } (konfirmasi ketik RESET)
  *   lock_vault        {}
  *   list_files        { folderId: string | null } -> FileEntry[] (isi 1 folder)
@@ -78,6 +79,68 @@ import incognitoIcon from './assets/incognito.png';
  * bawaan (keluar aplikasi). Di browser demo perilakunya sama lewat
  * tombol back browser.
  */
+
+
+// Cadangan passphrase: berkas yang diunduh TIDAK berisi passphrase
+// polos. Passphrase hanya dibuka sesudah sidik jari/PIN, lalu
+// dienkripsi lagi AES-256-GCM dengan kata sandi cadangan terpisah
+// (PBKDF2-HMAC-SHA256 600 ribu iterasi). Pulihkan dari layar kunci
+// memakai berkas + kata sandi cadangan itu; tanpa keduanya reset
+// tetap tidak bisa menyelamatkan berkas lama.
+const BACKUP_FORMAT = 'private-passphrase-backup-v1';
+function bytesToBase64(bytes) {
+  let binary = '';
+  bytes.forEach((byte) => { binary += String.fromCharCode(byte); });
+  return window.btoa(binary);
+}
+function base64ToBytes(value) {
+  const binary = window.atob(value);
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+}
+async function backupKey(password, salt) {
+  const material = await window.crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey'],
+  );
+  return window.crypto.subtle.deriveKey(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600000 },
+    material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'],
+  );
+}
+async function encryptPassphraseBackup(passphrase, password, accountLabel) {
+  const salt = window.crypto.getRandomValues(new Uint8Array(16));
+  const iv = window.crypto.getRandomValues(new Uint8Array(12));
+  const key = await backupKey(password, salt);
+  const ciphertext = await window.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(BACKUP_FORMAT) },
+    key, new TextEncoder().encode(passphrase),
+  );
+  return JSON.stringify({
+    format: BACKUP_FORMAT,
+    createdAt: new Date().toISOString(),
+    account: accountLabel || 'Private',
+    kdf: 'PBKDF2-HMAC-SHA256', iterations: 600000,
+    salt: bytesToBase64(salt), iv: bytesToBase64(iv),
+    ciphertext: bytesToBase64(new Uint8Array(ciphertext)),
+    note: 'Cadangan passphrase Private terenkripsi. Buka hanya di aplikasi Private dengan kata sandi cadangan Anda.',
+  }, null, 2);
+}
+async function decryptPassphraseBackup(contents, password) {
+  let data;
+  try { data = JSON.parse(contents); } catch { throw new Error('Berkas cadangan tidak terbaca.'); }
+  if (data?.format !== BACKUP_FORMAT || !data.salt || !data.iv || !data.ciphertext) {
+    throw new Error('Ini bukan berkas cadangan passphrase Private.');
+  }
+  try {
+    const key = await backupKey(password, base64ToBytes(data.salt));
+    const plain = await window.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: base64ToBytes(data.iv), additionalData: new TextEncoder().encode(BACKUP_FORMAT) },
+      key, base64ToBytes(data.ciphertext),
+    );
+    return new TextDecoder().decode(plain);
+  } catch {
+    throw new Error('Kata sandi cadangan salah atau berkas rusak.');
+  }
+}
 
 const isTauri =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -619,12 +682,129 @@ export default function App() {
 
   // Alur layar: setup -> phone -> otp -> twofa (bila perlu) -> passphrase -> manager
   const [screen, setScreen] = useState('setup');
+  // Animasi splash shared element saat aplikasi dibuka (pola video
+  // referensi, latar putih): layar putih polos, logo membesar di tengah, nama
+  // "Private" mengetik huruf demi huruf di bawahnya, lalu logo +
+  // nama yang sama terbang menyusut ke posisi brand di header layar
+  // pertama (elemen bersama/FLIP terukur, bukan lembar naik).
+  // Sekali saat buka, bukan tiap pindah layar. Mati saat
+  // reduced-motion.
+  const [curtainPhase, setCurtainPhase] = useState(() =>
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      ? 'done'
+      : 'splash',
+  );
+  const [curtainMinDone, setCurtainMinDone] = useState(false);
+  // Shared element: rect logo/nama splash dan tujuan brand header,
+  // diukur sesaat sebelum terbang supaya mendarat persis.
+  const curtainTileRef = useRef(null);
+  const curtainNameRef = useRef(null);
+  const sharedLogoRef = useRef(null);
+  const sharedNameRef = useRef(null);
+  const [sharedFlight, setSharedFlight] = useState(null);
   // Layar loading buka aplikasi: tampil selagi cek awal backend
-  // (akun/sesi/berkas) berjalan; hanya cincin mengelilingi logo
-  // yang bergerak. Demo tidak menunggu apa pun; ?boot=1 pratinjau.
+  // (akun/sesi/berkas) berjalan. Bila backend lebih lama dari
+  // splash curtain, cincin mengelilingi logo tetap jadi penanda
+  // loadingnya. Demo tidak menunggu apa pun; ?boot=1 pratinjau.
   const bootPreview =
     demo && new URLSearchParams(window.location.search).has('boot');
   const [booting, setBooting] = useState(!demo || bootPreview);
+
+  // Splash ditahan minimal sampai nama selesai mengetik + jeda
+  // sebentar, baru logo + nama boleh terbang ke header.
+  useEffect(() => {
+    if (curtainPhase !== 'splash') return undefined;
+    const timer = setTimeout(() => setCurtainMinDone(true), 2100);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (curtainPhase !== 'splash' || !curtainMinDone || booting) return;
+    const tile = curtainTileRef.current;
+    const targetLogo = document.querySelector('.brand-mark');
+    if (!tile || !targetLogo) {
+      setCurtainPhase('done');
+      return;
+    }
+    const rect = (el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.left, y: r.top, width: r.width, height: r.height };
+    };
+    const name = curtainNameRef.current;
+    const targetName = document.querySelector('.brand-name');
+    setSharedFlight({
+      logoFrom: rect(tile),
+      logoTo: rect(targetLogo),
+      nameFrom: name ? rect(name) : null,
+      nameTo: targetName ? rect(targetName) : null,
+      nameColor: targetName
+        ? getComputedStyle(targetName).color
+        : '#1b2138',
+    });
+    setCurtainPhase('shared');
+  }, [curtainPhase, curtainMinDone, booting]);
+
+  // Terbangnya logo + nama dari splash ke brand header (FLIP):
+  // posisi/ukuran awal persis splash, akhir persis header, lalu
+  // elemen header asli mengambil alih tanpa lompatan.
+  useEffect(() => {
+    if (curtainPhase !== 'shared' || !sharedFlight) return undefined;
+    const animations = [];
+    const fly = (el, from, to, fromExtra, toExtra) => {
+      if (!el || !from || !to || !from.width) return;
+      const dx = to.x - from.x;
+      const dy = to.y - from.y;
+      const scale = to.width / from.width;
+      animations.push(
+        el.animate(
+          [
+            { transform: 'translate(0px, 0px) scale(1)', ...fromExtra },
+            {
+              transform: `translate(${dx}px, ${dy}px) scale(${scale})`,
+              ...toExtra,
+            },
+          ],
+          {
+            duration: 680,
+            easing: 'cubic-bezier(.65,0,.25,1)',
+            fill: 'forwards',
+          },
+        ),
+      );
+    };
+    fly(
+      sharedLogoRef.current,
+      sharedFlight.logoFrom,
+      sharedFlight.logoTo,
+      { boxShadow: '0 18px 44px rgba(43,71,232,.35)' },
+      { boxShadow: '0 0 0 rgba(43,71,232,0)' },
+    );
+    fly(
+      sharedNameRef.current,
+      sharedFlight.nameFrom,
+      sharedFlight.nameTo,
+      { color: '#1b2138' },
+      { color: sharedFlight.nameColor },
+    );
+    const timer = setTimeout(() => setCurtainPhase('done'), 720);
+    return () => {
+      clearTimeout(timer);
+      animations.forEach((animation) => animation.cancel());
+    };
+  }, [curtainPhase, sharedFlight]);
+
+  // Selama splash/terbang, halaman tidak bisa digeser atau diketuk.
+  useEffect(() => {
+    if (curtainPhase === 'done') return undefined;
+    const root = document.documentElement;
+    const previous = root.style.overflow;
+    root.style.overflow = 'hidden';
+    window.scrollTo(0, 0);
+    return () => {
+      root.style.overflow = previous;
+    };
+  }, [curtainPhase]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -682,6 +862,12 @@ export default function App() {
   const [rememberInput, setRememberInput] = useState('');
   const rememberAutoTriedRef = useRef(false);
   const demoRememberRef = useRef({});
+  const [backupPassword, setBackupPassword] = useState('');
+  const [backupPasswordConfirm, setBackupPasswordConfirm] = useState('');
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [recoveryFileName, setRecoveryFileName] = useState('');
+  const recoveryContentsRef = useRef('');
 
   const [folders, setFolders] = useState(demo ? DEMO_FOLDERS : []);
   const [files, setFiles] = useState(demo ? DEMO_FILES : []);
@@ -1105,6 +1291,75 @@ export default function App() {
     setScreen(next);
   }
 
+  // Splash shared element: putih polos di atas layar berikutnya.
+  // Fase shared: latar putih memudar, logo + nama terbang ke brand
+  // header (klon terukur di bawah), layar pertama memudar masuk.
+  function curtain() {
+    if (curtainPhase === 'done') return null;
+    const shared = curtainPhase === 'shared';
+    return (
+      <div
+        className={`curtain${shared ? ' curtain-shared' : ''}`}
+        aria-hidden="true"
+      >
+        <div className="curtain-center">
+          <span className="curtain-tile" ref={curtainTileRef}>
+            {booting && curtainMinDone ? (
+              <span className="curtain-ring" />
+            ) : null}
+            <img src={incognitoIcon} alt="" width={46} height={46} />
+          </span>
+          <div className="curtain-name" ref={curtainNameRef}>
+            {'Private'.split('').map((letter, index) => (
+              <span
+                key={index}
+                style={{ animationDelay: `${650 + index * 85}ms` }}
+              >
+                {letter}
+              </span>
+            ))}
+          </div>
+          <div className="curtain-tag">BRANKAS BERKAS TERENKRIPSI</div>
+        </div>
+        {shared && sharedFlight ? (
+          <>
+            <span
+              className="shared-logo"
+              ref={sharedLogoRef}
+              style={{
+                left: sharedFlight.logoFrom.x,
+                top: sharedFlight.logoFrom.y,
+                width: sharedFlight.logoFrom.width,
+                height: sharedFlight.logoFrom.height,
+              }}
+            >
+              <img src={incognitoIcon} alt="" width={46} height={46} />
+            </span>
+            {sharedFlight.nameFrom && sharedFlight.nameTo ? (
+              <span
+                className="shared-name"
+                ref={sharedNameRef}
+                style={{
+                  left: sharedFlight.nameFrom.x,
+                  top: sharedFlight.nameFrom.y,
+                }}
+              >
+                Private
+              </span>
+            ) : null}
+          </>
+        ) : null}
+      </div>
+    );
+  }
+
+  function curtainContentClass(base) {
+    if (curtainPhase === 'splash') return `${base} curtain-content curtain-wait`;
+    if (curtainPhase === 'shared')
+      return `${base} curtain-content curtain-shared-content`;
+    return base;
+  }
+
   async function goToPassphrase() {
     if (!demo) {
       try {
@@ -1421,6 +1676,61 @@ export default function App() {
     } finally {
       setBusy(false);
     }
+  }
+
+
+  async function handleBackupDownload(event) {
+    event.preventDefault();
+    if (backupPassword.length < 8) { setError('Kata sandi cadangan minimal 8 karakter.'); return; }
+    if (backupPassword !== backupPasswordConfirm) { setError('Konfirmasi kata sandi cadangan tidak sama.'); return; }
+    setBusy(true); setError('');
+    try {
+      // Verifikasi pemilik HP dulu: passphrase hanya dibuka sidik jari/PIN.
+      const saved = demo
+        ? demoRememberRef.current[activeAccountId]
+        : await callBackend('passphrase_remember_unlock', { accountId: activeAccountId });
+      if (!saved) throw new Error('Aktifkan Ingat passphrase dulu, lalu coba lagi.');
+      const label = accounts.find((account) => account.id === activeAccountId)?.label;
+      const contents = await encryptPassphraseBackup(saved, backupPassword, label);
+      if (demo) {
+        const url = URL.createObjectURL(new Blob([contents], { type: 'application/json' }));
+        const link = document.createElement('a');
+        link.href = url; link.download = 'private-cadangan-passphrase.json'; link.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } else {
+        const destPath = await saveDialog({
+          defaultPath: 'private-cadangan-passphrase.json',
+          title: 'Simpan cadangan passphrase terenkripsi',
+        });
+        if (!destPath) return;
+        await callBackend('write_passphrase_backup', { destPath, contents });
+      }
+      setBackupPassword(''); setBackupPasswordConfirm(''); setModal(null);
+      showNotice('Cadangan terenkripsi tersimpan. Simpan berkas dan kata sandi cadangannya terpisah.');
+    } catch (err) {
+      setError(`Gagal membuat cadangan: ${err?.message || err}`);
+    } finally { setBusy(false); }
+  }
+
+  async function handleRecoveryFile(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    recoveryContentsRef.current = await file.text();
+    setRecoveryFileName(file.name);
+  }
+
+  async function handleRecovery(event) {
+    event.preventDefault();
+    if (!recoveryContentsRef.current) { setError('Pilih berkas cadangan dulu.'); return; }
+    if (!recoveryPassword) { setError('Isi kata sandi cadangan.'); return; }
+    setBusy(true); setError('');
+    try {
+      const recovered = await decryptPassphraseBackup(recoveryContentsRef.current, recoveryPassword);
+      if (!demo) { await callBackend('set_passphrase', { passphrase: recovered }); await loadLibrary(); }
+      recoveryContentsRef.current = ''; setRecoveryPassword(''); setRecoveryFileName(''); setRecoveryOpen(false);
+      setBusy(false); goTo('manager');
+      showNotice('Brankas terbuka dari cadangan passphrase.');
+    } catch (err) { fail(`Gagal memulihkan: ${err?.message || err}`); }
   }
 
   async function handlePassphrase(event) {
@@ -2603,11 +2913,13 @@ export default function App() {
 
   function authShell(title, description, children) {
     return (
-      <div className="auth-page">
+      <>
+        {curtain()}
+        <div className={curtainContentClass('auth-page')}>
         <header className="auth-topbar">
           <div className="brand">
             <img className="brand-mark" src={incognitoIcon} alt="" width={34} height={34} />
-            <span>Private</span>
+            <span className="brand-name">Private</span>
           </div>
           <span className="topbar-actions">
             {demo ? <span className="demo-badge">Demo lokal</span> : null}
@@ -2647,18 +2959,29 @@ export default function App() {
         <footer className="auth-footer">
           Berkas dienkripsi di HP ini sebelum disimpan. Passphrase tidak disimpan.
         </footer>
-      </div>
+        </div>
+      </>
     );
   }
 
   if (booting) {
-    return (
-      <div className="boot-splash" role="status" aria-label="Private sedang dimuat">
-        <div className="boot-logo-wrap">
-          <span className="boot-ring" aria-hidden="true" />
-          <img className="boot-logo" src={incognitoIcon} alt="" />
+    // Selagi backend dicek, yang tampil splash curtain yang sama;
+    // cincin mengelilingi logo muncul bila ceknya lebih lama dari
+    // animasi nama. Reduced-motion: layar loading cincin biasa.
+    if (curtainPhase === 'done') {
+      return (
+        <div className="boot-splash" role="status" aria-label="Private sedang dimuat">
+          <div className="boot-logo-wrap">
+            <span className="boot-ring" aria-hidden="true" />
+            <img className="boot-logo" src={incognitoIcon} alt="" />
+          </div>
+          <strong>Private</strong>
         </div>
-        <strong>Private</strong>
+      );
+    }
+    return (
+      <div role="status" aria-label="Private sedang dimuat">
+        {curtain()}
       </div>
     );
   }
@@ -2824,8 +3147,8 @@ export default function App() {
           <Icon name="shield" size={20} />
           <p>
             {rememberStatus.stored
-              ? 'Passphrase tersimpan terenkripsi di HP ini, dibuka dengan sidik jari/PIN. Kalau lupa passphrase aslinya, berkas tetap tidak bisa dibuka lagi.'
-              : 'Passphrase tidak disimpan. Kalau lupa, berkasnya tidak bisa dibuka lagi.'}
+              ? 'Passphrase tersimpan terenkripsi di HP ini, dibuka dengan sidik jari/PIN. Di Pengaturan bisa unduh cadangan terenkripsi untuk berjaga-jaga.'
+              : 'Passphrase tidak disimpan. Kalau lupa dan tidak punya cadangan terenkripsi, berkasnya tidak bisa dibuka lagi.'}
           </p>
         </div>
 
@@ -2872,15 +3195,15 @@ export default function App() {
           </label>
         ) : null}
 
-        {!setting && !resetOpen ? (
-          <button
-            type="button"
-            className="text-button reset-link"
-            disabled={busy}
-            onClick={() => setResetOpen(true)}
-          >
-            Reset
-          </button>
+        {!setting && !resetOpen && !recoveryOpen ? (
+          <div className="passphrase-links">
+            <button type="button" className="text-button reset-link" disabled={busy} onClick={() => setRecoveryOpen(true)}>
+              Pulihkan dari cadangan
+            </button>
+            <button type="button" className="text-button reset-link" disabled={busy} onClick={() => setResetOpen(true)}>
+              Reset
+            </button>
+          </div>
         ) : null}
 
         {setting
@@ -2901,13 +3224,39 @@ export default function App() {
         </button>
         {cancelAddButton}
       </form>
+
+      {!setting && recoveryOpen ? (
+        <form className="auth-form reset-vault" onSubmit={handleRecovery}>
+          <div className="encryption-note">
+            <Icon name="shield" size={20} />
+            <p>Pilih berkas cadangan terenkripsi, lalu isi kata sandi cadangannya. Passphrase tidak ditampilkan; brankas langsung dibuka bila benar.</p>
+          </div>
+          <div className="field">
+            <label htmlFor="recovery-file">Berkas cadangan</label>
+            <input id="recovery-file" type="file" accept=".json,application/json" onChange={handleRecoveryFile} />
+            {recoveryFileName ? <small>{recoveryFileName}</small> : null}
+          </div>
+          {passwordField({
+            id: 'recovery-password', label: 'Kata sandi cadangan', value: recoveryPassword,
+            onChange: setRecoveryPassword, show: showPassphrase,
+            onToggle: () => setShowPassphrase((value) => !value),
+            autoComplete: 'current-password', placeholder: 'Kata sandi saat cadangan dibuat',
+          })}
+          <button type="submit" className="button button-primary button-block" disabled={busy}>
+            {busy ? 'Memulihkan…' : 'Pulihkan dan buka brankas'}
+          </button>
+          <button type="button" className="button button-ghost button-block" disabled={busy} onClick={() => setRecoveryOpen(false)}>
+            Batal
+          </button>
+        </form>
+      ) : null}
       {!setting && resetOpen ? (
         <form className="auth-form reset-vault" onSubmit={handleResetVault}>
           <div className="alert alert-error" role="alert">
             Reset menghapus header dan manifest lama di channel, lalu membuat
             brankas baru. Berkas lama tidak bisa dibuka lagi sesudah ini.
             Pakai hanya bila passphrase yang benar tetap ditolak atau
-            passphrase memang lupa.
+            passphrase lupa dan tidak ada cadangan. Sidik jari/PIN saja tidak bisa mereset passphrase sambil menyelamatkan berkas lama.
           </div>
           {passwordField({
             id: 'reset-passphrase',
@@ -3206,11 +3555,13 @@ export default function App() {
   );
 
   return (
-    <div className="app-shell">
+    <>
+      {curtain()}
+      <div className={curtainContentClass('app-shell')}>
       <header className="fm-topbar">
         <div className="brand">
           <img className="brand-mark" src={incognitoIcon} alt="" width={34} height={34} />
-          <span>Private</span>
+          <span className="brand-name">Private</span>
           {demo ? <span className="demo-badge">Demo lokal</span> : null}
         </div>
         <span className="topbar-actions">
@@ -3828,6 +4179,24 @@ export default function App() {
                   {rememberStatus.stored ? 'Aktif' : 'Mati'}
                 </span>
               </button>
+
+              <button
+                type="button"
+                className="settings-row button-row"
+                disabled={busy || !rememberStatus.stored}
+                onClick={() => { setError(''); setModal('passphrase-backup'); }}
+              >
+                <span className="entry-icon doc"><Icon name="download" size={22} /></span>
+                <span className="settings-text">
+                  <strong>Cadangan passphrase terenkripsi</strong>
+                  <small>
+                    {rememberStatus.stored
+                      ? 'Unduh sesudah sidik jari/PIN. Berkas terenkripsi kata sandi cadangan terpisah, bukan passphrase polos.'
+                      : 'Aktifkan Ingat passphrase dulu agar cadangan bisa dibuat sesudah sidik jari/PIN.'}
+                  </small>
+                </span>
+                <Icon name="chevronRight" size={18} />
+              </button>
               <button type="button" className="settings-row button-row" onClick={handleLock}>
                 <span className="entry-icon pdf"><Icon name="lock" size={22} /></span>
                 <span className="settings-text">
@@ -3932,7 +4301,7 @@ export default function App() {
         </button>
         <button
           type="button"
-          className="bottom-nav-plus"
+          className={fabOpen ? 'bottom-nav-plus open' : 'bottom-nav-plus'}
           onClick={() => { setTab('berkas'); setFabOpen((v) => !v); }}
           aria-label="Tambah berkas atau folder"
           aria-expanded={fabOpen}
@@ -4229,6 +4598,46 @@ export default function App() {
         </div>
       ) : null}
 
+
+      {modal === 'passphrase-backup' ? (
+        <div className="modal-backdrop" role="presentation">
+          <form className="modal" onSubmit={handleBackupDownload} aria-label="Cadangan passphrase terenkripsi">
+            <div className="modal-heading">
+              <h2>Cadangan passphrase</h2>
+              <button type="button" className="icon-button" onClick={() => setModal(null)} aria-label="Tutup">
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <p>
+              Sesudah sidik jari/PIN, passphrase dienkripsi lagi dengan kata
+              sandi cadangan pilihan Anda, lalu berkasnya diunduh. Berkas itu
+              tidak berisi passphrase polos. Simpan berkas dan kata sandi
+              cadangannya di tempat terpisah; lupa keduanya berarti cadangan
+              tidak bisa dipakai.
+            </p>
+            {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+            {passwordField({
+              id: 'backup-password', label: 'Kata sandi cadangan', value: backupPassword,
+              onChange: setBackupPassword, show: showPassphrase,
+              onToggle: () => setShowPassphrase((value) => !value),
+              autoComplete: 'new-password', placeholder: 'Minimal 8 karakter, beda dari passphrase',
+            })}
+            {passwordField({
+              id: 'backup-password-confirm', label: 'Ulangi kata sandi cadangan', value: backupPasswordConfirm,
+              onChange: setBackupPasswordConfirm, show: showPassphrase,
+              onToggle: () => setShowPassphrase((value) => !value),
+              autoComplete: 'new-password', placeholder: 'Ketik ulang kata sandi cadangan',
+            })}
+            <div className="modal-actions">
+              <button type="button" className="button button-secondary" onClick={() => setModal(null)}>Batal</button>
+              <button type="submit" className="button button-primary" disabled={busy}>
+                {busy ? 'Menunggu sidik jari/PIN…' : 'Verifikasi & unduh'}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
       {modal === 'folder' ? (
         <div className="modal-backdrop" role="presentation">
           <form className="modal" onSubmit={handleCreateFolder} aria-label="Buat folder virtual">
@@ -4367,6 +4776,7 @@ export default function App() {
           </div>
         </div>
       ) : null}
-    </div>
+      </div>
+    </>
   );
 }

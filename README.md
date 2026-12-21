@@ -134,6 +134,7 @@ selalu string): `app_status`, `setup_credentials`, `login_start`,
 `preview_file`, `thumbnail_file`, `store_thumbnail`, `backfill_thumbnail`, `clear_previews`, `delete_file`, `list_accounts`,
 `passphrase_remember_status`, `passphrase_remember_store`,
 `passphrase_remember_unlock`, `passphrase_remember_clear`,
+`write_passphrase_backup`,
 `add_account`, `switch_account`, `remove_account`, `get_profile`,
 `update_profile`, `set_profile_photo`, `clear_local_profile`, `rename_account`.
 `login_*` mengembalikan
@@ -174,11 +175,17 @@ di my.telegram.org akan mematikan sesi aplikasi yang memakainya.
 
 ## Peringatan penting
 
-- **Passphrase hilang = data hilang.** Tidak ada pemulihan, tidak ada
-  "lupa passphrase", dan pengembang tidak bisa membantu. Itu konsekuensi
-  enkripsi ujung-ke-ujung: yang bisa membuka berkas hanya passphrase
-  Anda. Simpan passphrase di tempat aman terpisah sebelum mengunggah
-  berkas penting.
+- **Passphrase hilang tanpa cadangan = data hilang.** Pengembang tidak
+  bisa membantu; itu konsekuensi enkripsi ujung-ke-ujung. Buat
+  **cadangan passphrase terenkripsi** di Pengaturan → Brankas sesudah
+  mengaktifkan Ingat passphrase: sidik jari/PIN membuka passphrase di
+  HP, lalu passphrase dienkripsi lagi dengan kata sandi cadangan
+  terpisah sebelum berkas diunduh (berkas tidak berisi passphrase
+  polos). Lupa passphrase: di layar buka brankas pilih **Pulihkan dari
+  cadangan**, pilih berkas itu, isi kata sandi cadangannya. Simpan
+  berkas dan kata sandi cadangan terpisah; lupa keduanya, cadangan
+  tidak bisa dipakai. Sidik jari/PIN saja tidak bisa mereset
+  passphrase sambil menyelamatkan berkas lama.
 - **Risiko pembatasan/ban akun.** Private adalah klien Telegram tidak
   resmi yang memakai API akun pribadi sebagai penyimpanan. Itu bukan
   penggunaan yang Telegram sediakan; akun yang mengunggah sangat banyak
@@ -395,25 +402,46 @@ Telegram apa pun:
   untuk aplikasi, semua ukuran ikon Tauri/Android dan splash dirender
   dari geometri yang sama); di header dan ikon aplikasi tampil di
   latar biru `#364fc7` agar terbaca.
-- Splash Android: incognito putih besar di latar biru aplikasi
-  `#364fc7` + nama **Private** (`res/drawable/splash.xml`, tema
-  `values`/`values-night`/`values-v31`/`values-night-v31`, ikon splash
-  opak biru berisi satu logo tengah + nama Private untuk Android 12+,
-  tanpa branding image terpisah agar tidak ada logo dobel
-  besar+kecil); splash awal WebView sama komposisinya, logo SVG
-  inline agar tidak bergantung muatan berkas, dengan animasi loading
-  hanya cincin berputar mengelilingi logo; logo dan nama diam.
-  Layar loading React memakai komposisi yang sama agar tidak ada
-  flash/logo dobel, cincin diam bila reduced motion, tanpa library
-  animasi tambahan (cincin CSS murni, tanpa beban bundle ekstra untuk
-  hasil yang sama), dan tidak menahan layar pertama lebih lama
-  dari cek awalnya. Tombol titik tiga berkas 18×26 px duduk
+- Splash shared element saat aplikasi dibuka, mengikuti pola
+  video referensi dengan latar putih (layar putih polos, logo
+  membesar di tengah, nama mengetik huruf demi huruf, lalu logo +
+  nama yang sama terbang menyusut ke header layar pertama):
+  splash native Android putih polos (`res/drawable/splash.xml`,
+  tema `values`/`values-night`/`values-v31`/`values-night-v31`,
+  ikon splash Android 12+ biru di latar putih yang sama, ikon
+  status bar gelap) menyambung ke splash awal WebView putih polos
+  di `index.html` (logo + cincin hanya muncul bila React lama
+  termuat), lalu animasi React: logo incognito di kotak biru
+  membulat membesar di tengah layar putih `#ffffff`, nama
+  **Private** gelap mengetik huruf demi huruf di bawahnya +
+  tagline kecil, kemudian logo + nama terbang (FLIP terukur dari
+  rect splash ke rect brand header, WAAPI) mendarat persis di
+  logo + nama header layar pertama sementara latar putih memudar
+  dan layar pertama memudar masuk. Sekali
+  saat aplikasi dibuka, bukan tiap pindah layar; mati bila
+  reduced motion aktif. Bila cek awal backend lebih lama dari
+  animasinya, cincin berputar mengelilingi logo jadi penanda
+  loading sampai layar pertama siap. Tanpa library animasi
+  tambahan. Tombol titik tiga berkas 18×26 px duduk
   8 px dari tepi kanan kartu kisi agar tidak menempel pojok.
   Tombol memantul halus saat ditekan lalu dilepas dan
   modal/bottom-sheet membesar lembut saat dibuka, CSS murni tanpa
-  library animasi tambahan dan tanpa mengubah loading hanya-cincin
-  di atas; keduanya mati bila reduced motion aktif di perangkat.
-  Resource terverifikasi `aapt2 compile`.
+  library animasi tambahan; keduanya mati bila reduced motion
+  aktif di perangkat. Animasi lainnya juga dibuat menarik dengan
+  pola yang sama: isi halaman/tab dan daftar berkas/folder/
+  kategori/pengaturan/transfer/notifikasi masuk berurutan
+  (stagger) saat dibuka atau folder berganti, ikon tab aktif di
+  navigasi bawah melompat kecil dengan titik penanda, tombol +
+  menyusut saat di-tap, ikonnya berputar membesar jadi x
+  dengan cincin denyut sekali, dan aksinya (Folder baru/Unggah berkas sama
+  lebar dan tinggi, ikon dan teks sejajar) naik berurutan, thumbnail/centang/
+  badge memudar-memantul masuk, ikon keadaan kosong melayang
+  pelan, motif kartu total tersimpan bergeser sangat pelan,
+  pemberitahuan turun memudar, langkah login terisi membesar,
+  dan viewer membesar lembut dari tengah (zoom cubit tidak
+  berubah). Semua hanya opacity/transform/scale, durasi singkat,
+  mati bila reduced motion aktif, dan loading tetap hanya cincin
+  berputar di logo.
 - Di HP asli: APK debug terpasang, login Telegram asli tembus sampai
   passphrase; error manifest kosong sesudahnya sudah diperbaiki di
   kode (tes regresi lulus) tapi belum terverifikasi ulang di HP.

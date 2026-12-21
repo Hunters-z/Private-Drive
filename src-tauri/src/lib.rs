@@ -324,6 +324,19 @@ async fn passphrase_remember_clear(
     }
 }
 
+
+/// Tulis berkas cadangan passphrase yang SUDAH terenkripsi frontend
+/// (AES-256-GCM, kata sandi cadangan terpisah) ke path pilihan
+/// pengguna dari dialog simpan. Backend tidak menerima passphrase
+/// polos di perintah ini.
+#[tauri::command]
+async fn write_passphrase_backup(dest_path: String, contents: String) -> Result<(), String> {
+    if contents.len() > 64 * 1024 || !contents.contains("private-passphrase-backup-v1") {
+        return Err("isi cadangan tidak valid".into());
+    }
+    std::fs::write(&dest_path, contents).map_err(|e| format!("gagal menyimpan cadangan: {e}"))
+}
+
 /// Salin URI `content://` Android ke cache aplikasi lewat plugin
 /// Kotlin (ContentResolver); mengembalikan path berkas salinannya.
 /// Pemanggil wajib menghapus salinan itu sesudah selesai/gagal
@@ -859,6 +872,7 @@ pub fn run() {
             passphrase_remember_store,
             passphrase_remember_unlock,
             passphrase_remember_clear,
+            write_passphrase_backup,
             reset_vault,
             lock_vault,
             list_accounts,

@@ -1,13 +1,14 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <!-- Android 12+ splash API: latar biru aplikasi, ikon incognito
-         transparan besar, tanpa kotak hitam. -->
+    <!-- Android 12+ splash API: latar putih shared element, ikon
+         incognito biru besar. -->
     <style name="Theme.private" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="android:windowBackground">@drawable/splash</item>
-        <item name="android:statusBarColor">@color/splash_blue</item>
-        <item name="android:navigationBarColor">@color/splash_blue</item>
-        <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowSplashScreenBackground">@color/splash_blue</item>
+        <item name="android:statusBarColor">@color/splash_white</item>
+        <item name="android:navigationBarColor">@color/splash_white</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowSplashScreenBackground">@color/splash_white</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>
-        <item name="android:windowSplashScreenIconBackgroundColor">@color/splash_blue</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/splash_white</item>
     </style>
 </resources>

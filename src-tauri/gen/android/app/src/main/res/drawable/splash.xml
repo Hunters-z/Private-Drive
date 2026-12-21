@@ -1,12 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Splash native: putih polos, menyambung ke animasi shared element
+     React (logo membesar, nama mengetik, logo+nama terbang ke header). -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item android:drawable="@color/splash_blue" />
-    <item
-        android:width="280dp"
-        android:height="340dp"
-        android:gravity="center">
-        <bitmap
-            android:src="@drawable/splash_logo"
-            android:gravity="center" />
-    </item>
+    <item android:drawable="@color/splash_white" />
 </layer-list>

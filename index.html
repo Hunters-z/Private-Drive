@@ -15,10 +15,12 @@
       } catch (e) {}
     </script>
     <style>
-      /* Splash awal selagi aplikasi dimuat: incognito transparan besar
-         di latar biru aplikasi + nama Private. Digantikan React saat
-         layar pertama tampil. */
-      html, body { margin: 0; background: #364fc7; }
+      /* Splash awal selagi aplikasi dimuat: putih polos, awal animasi
+         shared element React (logo membesar, nama mengetik, lalu
+         logo + nama terbang ke header layar pertama).
+         Logo + cincin di bawah hanya muncul bila React lama termuat,
+         sebagai penanda loading. */
+      html, body { margin: 0; background: #ffffff; }
       .splash {
         min-height: 100dvh;
         display: flex;
@@ -26,8 +28,10 @@
         align-items: center;
         justify-content: center;
         gap: 2px;
-        background: #364fc7;
-        color: #fff;
+        background: #ffffff;
+        color: #1b2138;
+        opacity: 0;
+        animation: splash-late 400ms ease 2.8s both;
         font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       }
       .splash-logo-wrap {
@@ -40,17 +44,25 @@
       .splash-ring {
         position: absolute; inset: 2%;
         border-radius: 50%;
-        border: 2px solid rgba(255,255,255,.18);
-        border-top-color: rgba(255,255,255,.95);
+        border: 2px solid rgba(54,79,199,.16);
+        border-top-color: #364fc7;
         animation: splash-spin 1.5s linear infinite;
       }
       .splash-ring::after {
         content: ""; position: absolute; inset: 7%;
         border-radius: 50%;
-        border: 1px solid rgba(255,255,255,.10);
+        border: 1px solid rgba(54,79,199,.10);
+      }
+      .splash-logo {
+        background: linear-gradient(145deg, #3b5bdb, #2b47e8);
+        border-radius: 22%;
+        padding: 5%;
+        box-sizing: border-box;
       }
       @keyframes splash-spin { to { transform: rotate(360deg); } }
+      @keyframes splash-late { to { opacity: 1; } }
       @media (prefers-reduced-motion: reduce) {
+        .splash { opacity: 1; animation: none; }
         .splash-ring { animation: none !important; }
       }
     </style>
