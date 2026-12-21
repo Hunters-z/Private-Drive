@@ -116,6 +116,38 @@ fn manifest_revision_of(caption: &str, file_name: &str, vault_id: &str) -> Optio
     })
 }
 
+/// Dokumen manifest satu vault dari hasil SATU pindaian channel.
+/// Membuka brankas dulu memindai seluruh pesan channel berkali-kali
+/// (cari header, lalu cari manifest per header yang terbuka) dan
+/// mengunduh semua revisi manifest; makin banyak berkas/revisi,
+/// makin lama sidik jari terasa "dibaca" padahal yang lama adalah
+/// penemuan sesudahnya. Sekarang satu pindaian dipakai bersama.
+fn manifest_documents_from(documents: &[(i32, String, String)], vault_id: &str) -> Vec<(i32, u64)> {
+    let mut docs: Vec<(i32, u64)> = documents
+        .iter()
+        .filter_map(|(id, caption, file_name)| {
+            manifest_revision_of(caption, file_name, vault_id).map(|rev| (*id, rev))
+        })
+        .collect();
+    docs.sort_by_key(|(_, rev)| *rev);
+    docs
+}
+
+/// Apakah hasil unduhan kelompok revisi tertinggi sudah cukup
+/// menentukan manifest, tanpa mengunduh revisi lama: revisi
+/// tertinggi yang berisi (atau tombstone sah) selalu menang atas
+/// revisi lama (lihat pick_manifest_revision). Revisi lama hanya
+/// perlu diunduh bila kelompok tertinggi kosong/gagal semua,
+/// yaitu jalur pemulihan manifest kosong yang terunggah belakangan.
+fn highest_revision_decides(downloaded: &[(i32, u64, Option<Manifest>)]) -> bool {
+    downloaded.iter().any(|(_, _, manifest)| {
+        manifest
+            .as_ref()
+            .map(|m| m.visible_count() > 0 || !m.entries.is_empty())
+            .unwrap_or(false)
+    })
+}
+
 fn manifest_from_download(
     master: &Key32,
     vault_id: &str,
@@ -294,7 +326,6 @@ fn rewrap_entry_key(entry: &Entry, from: &Key32, to: &Key32) -> Option<Entry> {
     Some(recovered)
 }
 
-
 /// Bungkus ulang semua kunci berkas manifest dari master lama ke
 /// master baru (ganti passphrase). Berkas terlihat yang kuncinya
 /// gagal dibuka menggagalkan seluruh proses sebelum apa pun
@@ -428,7 +459,17 @@ impl Vault {
         // berisi (lihat manifest_score), bukan yang terbaru — vault
         // kosong sisa percobaan terakhir tidak boleh menyembunyikan
         // folder/berkas vault lama sesudah install ulang.
-        let header_ids = Self::find_header_messages(&tg).await?;
+        // Satu pindaian seluruh channel untuk header + manifest
+        // semua vault kandidat (dulu pindaian penuh diulang per
+        // tahap dan per header: buka brankas terasa lama).
+        let documents = tg.list_documents(DISCOVERY_SCAN_LIMIT).await?;
+        let header_ids: Vec<i32> = documents
+            .iter()
+            .filter(|(_, caption, file_name)| {
+                document_name_matches(caption, file_name, HEADER_DOCUMENT_NAME)
+            })
+            .map(|(id, _, _)| *id)
+            .collect();
         if header_ids.is_empty() {
             return Err(Error::NotFound("vault header in channel".into()));
         }
@@ -436,6 +477,10 @@ impl Vault {
         let mut saw_valid_header = false;
         let mut header_error: Option<Error> = None;
         let mut unlockable: Vec<(i32, VaultHeader, Key32)> = Vec::new();
+        // Header identik (salt+parameter+verifier sama) tidak
+        // menjalankan Argon2id 64 MiB lagi: hasilnya pasti sama.
+        let mut unlock_cache: std::collections::HashMap<String, Option<Key32>> =
+            std::collections::HashMap::new();
         for header_message_id in header_ids {
             let header_path = work_dir.join(HEADER_DOCUMENT_NAME);
             // Satu dokumen header gagal diunduh (mis. 0 byte
@@ -464,7 +509,34 @@ impl Vault {
                 }
             };
             saw_valid_header = true;
-            match header.unlock(passphrase) {
+            let cache_key = format!(
+                "{:?}|{}|{}|{}|{}",
+                header.kdf,
+                header.salt_b64,
+                header.argon2_m_cost_kib,
+                header.iterations,
+                header.verifier_b64
+            );
+            let unlocked = match unlock_cache.get(&cache_key) {
+                Some(cached) => match cached {
+                    Some(master) => Ok(*master),
+                    None => Err(Error::WrongPassphrase),
+                },
+                None => {
+                    let result = header.unlock(passphrase);
+                    match &result {
+                        Ok(master) => {
+                            unlock_cache.insert(cache_key, Some(*master));
+                        }
+                        Err(Error::WrongPassphrase) => {
+                            unlock_cache.insert(cache_key, None);
+                        }
+                        Err(_) => {}
+                    }
+                    result
+                }
+            };
+            match unlocked {
                 Ok(master) => unlockable.push((header_message_id, header, master)),
                 // Header dari percobaan lain dengan passphrase beda.
                 Err(Error::WrongPassphrase) => continue,
@@ -504,11 +576,14 @@ impl Vault {
             let candidate = async {
                 let mut manifest_message_id = None;
                 let mut needs_push = false;
-                // Semua revisi manifest diperiksa, bukan hanya yang
-                // tertinggi: manifest kosong yang terunggah belakangan
-                // tidak boleh menyembunyikan isi revisi sebelumnya
-                // (folder hilang sesudah kunci/buka lagi, 2026-12-15).
-                let manifest_docs = Self::find_manifest_documents(&tg, &header.vault_id).await?;
+                // Revisi tertinggi diunduh dulu. Bila berisi, revisi
+                // lama tidak perlu diunduh (revisi tertinggi yang
+                // berisi selalu menang). Bila kelompok tertinggi
+                // kosong/gagal semua, barulah revisi lama diperiksa:
+                // manifest kosong yang terunggah belakangan tidak
+                // boleh menyembunyikan isi revisi sebelumnya (folder
+                // hilang sesudah kunci/buka lagi, 2026-12-15).
+                let manifest_docs = manifest_documents_from(&documents, &header.vault_id);
                 let manifest = if manifest_docs.is_empty() {
                     // Belum ada manifest sama sekali (header
                     // terunggah, manifest belum): brankas baru.
@@ -517,27 +592,51 @@ impl Vault {
                 } else {
                     let mut downloaded: Vec<(i32, u64, Option<Manifest>)> = Vec::new();
                     let mut manifest_error: Option<Error> = None;
-                    for (message_id, revision) in &manifest_docs {
-                        let manifest_path = work_dir.join("manifest-download.bin");
-                        // Satu revisi manifest gagal diunduh tidak
-                        // menggagalkan revisi lain yang utuh.
-                        let fetched = async {
-                            tg.download_document(*message_id, &manifest_path).await?;
-                            let bytes = std::fs::read(&manifest_path)?;
-                            let _ = std::fs::remove_file(&manifest_path);
-                            manifest_from_download(&master, &header.vault_id, &bytes)
-                        }
-                        .await;
-                        match fetched {
-                            Ok(parsed) => {
-                                downloaded.push((*message_id, *revision, parsed));
+                    let highest_revision = manifest_docs.iter().map(|d| d.1).max().unwrap_or(0);
+                    // Kelompok revisi tertinggi dulu, sisanya hanya
+                    // bila kelompok itu tidak menentukan (kosong/gagal).
+                    let ordered_docs: Vec<&(i32, u64)> = manifest_docs
+                        .iter()
+                        .filter(|d| d.1 == highest_revision)
+                        .collect();
+                    let older_docs: Vec<&(i32, u64)> = manifest_docs
+                        .iter()
+                        .filter(|d| d.1 != highest_revision)
+                        .collect();
+                    let mut stage = 0;
+                    loop {
+                        let batch = if stage == 0 {
+                            &ordered_docs
+                        } else {
+                            &older_docs
+                        };
+                        for (message_id, revision) in batch.iter().copied() {
+                            let manifest_path = work_dir.join("manifest-download.bin");
+                            // Satu revisi manifest gagal diunduh tidak
+                            // menggagalkan revisi lain yang utuh.
+                            let fetched = async {
+                                tg.download_document(*message_id, &manifest_path).await?;
+                                let bytes = std::fs::read(&manifest_path)?;
+                                let _ = std::fs::remove_file(&manifest_path);
+                                manifest_from_download(&master, &header.vault_id, &bytes)
                             }
-                            Err(e) => {
-                                if manifest_error.is_none() {
-                                    manifest_error = Some(e);
+                            .await;
+                            match fetched {
+                                Ok(parsed) => {
+                                    downloaded.push((*message_id, *revision, parsed));
+                                }
+                                Err(e) => {
+                                    if manifest_error.is_none() {
+                                        manifest_error = Some(e);
+                                    }
                                 }
                             }
                         }
+                        if stage == 0 && !highest_revision_decides(&downloaded) {
+                            stage = 1;
+                            continue;
+                        }
+                        break;
                     }
                     if downloaded.is_empty() {
                         if let Some(e) = manifest_error {
@@ -979,6 +1078,20 @@ impl Vault {
         self.push_manifest().await
     }
 
+    /// Pindah banyak berkas/folder sekaligus: validasi atomik di
+    /// manifest, lalu SATU unggahan manifest untuk semuanya (dulu
+    /// pindah satu-satu mengunggah manifest per berkas). Unggahan
+    /// gagal mengembalikan manifest di memori seperti semula.
+    pub async fn move_many(&mut self, ids: &[String], new_parent: Option<String>) -> Result<usize> {
+        let backup = self.manifest.clone();
+        let count = self.manifest.move_many(ids, new_parent)?;
+        if let Err(e) = self.push_manifest().await {
+            self.manifest = backup;
+            return Err(e);
+        }
+        Ok(count)
+    }
+
     /// Encrypt and upload a local file (chunked above 1.9 GB).
     /// On failure, already-uploaded parts are deleted best-effort.
     /// `thumb` adalah thumbnail JPEG kecil (gambar saja) yang dibuat
@@ -1290,7 +1403,6 @@ impl Vault {
         Ok(removed)
     }
 
-
     /// Ganti passphrase brankas yang sedang terbuka tanpa mengubah
     /// isi berkas: header baru (salt/verifier baru, vault_id sama),
     /// semua kunci berkas dibungkus ulang ke master key baru, dan
@@ -1333,11 +1445,13 @@ impl Vault {
         // Manifest baru dulu, header baru sesudahnya: bila terputus
         // di tengah, header lama + revisi manifest lama masih utuh
         // dan passphrase lama masih membuka brankas seperti semula.
-        let manifest_name =
-            manifest_document_name(&new_header.vault_id, new_manifest.revision);
+        let manifest_name = manifest_document_name(&new_header.vault_id, new_manifest.revision);
         let manifest_path = self.work_dir.join(&manifest_name);
         std::fs::write(&manifest_path, new_manifest.encode(&new_master)?)?;
-        let new_manifest_id = self.tg.upload_document(&manifest_path, &manifest_name).await;
+        let new_manifest_id = self
+            .tg
+            .upload_document(&manifest_path, &manifest_name)
+            .await;
         let _ = std::fs::remove_file(&manifest_path);
         let new_manifest_id = new_manifest_id?;
 
@@ -1400,8 +1514,7 @@ impl Vault {
 
         // Kumpulkan subpohon terlihat + path relatif di dalam ZIP.
         let mut zip_entries: Vec<(String, Option<String>)> = Vec::new(); // (path zip, entry id berkas)
-        let mut stack: Vec<(String, String)> =
-            vec![(root.id.clone(), zip_segment(&root.name))];
+        let mut stack: Vec<(String, String)> = vec![(root.id.clone(), zip_segment(&root.name))];
         let mut guard = 0usize;
         while let Some((id, prefix)) = stack.pop() {
             guard += 1;
@@ -1437,9 +1550,7 @@ impl Vault {
             ));
         }
 
-        let temp_dir = self
-            .work_dir
-            .join(format!("zip-{}", uuid::Uuid::new_v4()));
+        let temp_dir = self.work_dir.join(format!("zip-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir)?;
         let result = async {
             let mut sources: Vec<(String, Option<PathBuf>)> = Vec::new();
@@ -1494,7 +1605,6 @@ mod tests {
     use super::*;
     use crate::crypto::random_key;
 
-
     #[test]
     fn rewrap_manifest_keys_moves_to_new_master() {
         // Ganti passphrase: kunci berkas sama, bungkusnya pindah ke
@@ -1511,14 +1621,52 @@ mod tests {
 
         let next = rewrap_manifest_keys(&manifest, &old_master, &new_master).unwrap();
         assert_eq!(next.revision, revision_before + 1);
-        let wrapped = next.get(&file_id).unwrap().wrapped_key_b64.as_deref().unwrap();
-        assert_eq!(unwrap_file_key(&new_master, &file_id, wrapped).unwrap(), file_key);
+        let wrapped = next
+            .get(&file_id)
+            .unwrap()
+            .wrapped_key_b64
+            .as_deref()
+            .unwrap();
+        assert_eq!(
+            unwrap_file_key(&new_master, &file_id, wrapped).unwrap(),
+            file_key
+        );
         assert!(unwrap_file_key(&old_master, &file_id, wrapped).is_err());
         let blob = next.encode(&new_master).unwrap();
         assert!(Manifest::decode(&new_master, "vault-1", &blob).is_ok());
         assert!(Manifest::decode(&old_master, "vault-1", &blob).is_err());
         // Master asal yang salah menggagalkan sebelum apa pun berubah.
         assert!(rewrap_manifest_keys(&manifest, &new_master, &old_master).is_err());
+    }
+
+    #[test]
+    fn manifest_documents_from_one_scan_and_highest_decides() {
+        // Satu pindaian channel: header + manifest semua vault
+        // dipilah dari daftar yang sama, tanpa pindai ulang.
+        let documents = vec![
+            (9, "private_vault_header.json".into(), String::new()),
+            (8, "private_vault-1_manifest-3.bin".into(), String::new()),
+            (7, String::new(), "private_vault-1_manifest-2.bin".into()),
+            (6, "private_vault-2_manifest-5.bin".into(), String::new()),
+            (5, "berkas-biasa".into(), "foto.jpg".into()),
+        ];
+        assert_eq!(
+            manifest_documents_from(&documents, "vault-1"),
+            vec![(7, 2), (8, 3)]
+        );
+        assert_eq!(manifest_documents_from(&documents, "vault-2"), vec![(6, 5)]);
+        // Kelompok revisi tertinggi yang berisi menentukan sendiri;
+        // yang kosong tidak, revisi lama harus diperiksa (pemulihan).
+        let mut filled = Manifest::new("vault-1");
+        filled.add(Entry::new_folder("Contoh", None)).unwrap();
+        assert!(highest_revision_decides(&[(8, 3, Some(filled))]));
+        assert!(!highest_revision_decides(&[(8, 3, None)]));
+        assert!(!highest_revision_decides(&[(
+            8,
+            3,
+            Some(Manifest::new("vault-1"))
+        )]));
+        assert!(!highest_revision_decides(&[]));
     }
 
     #[test]

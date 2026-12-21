@@ -261,7 +261,13 @@ impl From<ProfileInfo> for UserProfile {
 /// itu tidak diketahui — memilih vault lain yang mungkin kosong
 /// akan menyembunyikan isinya, jadi errornya wajib naik.
 fn candidate_open_failure_is_fatal(error: &Error) -> bool {
-    !matches!(error, Error::WrongPassphrase)
+    // WrongPassphrase: header ada tapi passphrase beda.
+    // NotFound: channel ini memang tidak berisi header brankas.
+    // Keduanya bukan kegagalan pemeriksaan; channel lain dicoba,
+    // dan brankas baru hanya dibuat bila tidak ada header di mana
+    // pun. Error lain (jaringan/manifest) fatal agar isi lama
+    // tidak tertimpa brankas kosong.
+    !matches!(error, Error::WrongPassphrase | Error::NotFound(_))
 }
 
 /// Penanda brankas terakhir yang berhasil dibuka di perangkat ini:
@@ -850,8 +856,12 @@ impl PrivateCore {
             Ok(tg) => tg.is_authorized().await.unwrap_or(false),
             Err(_) => false,
         };
-        let mut vault_exists = false;
-        if authorized {
+        // Penanda brankas terakhir di HP ini cukup membuktikan
+        // vault ada: lewati pindaian channel penuh agar layar
+        // passphrase + prompt sidik jari muncul lebih cepat.
+        // Tanpa penanda (install ulang) pindaian tetap jalan.
+        let mut vault_exists = authorized && self.load_vault_hint().is_some();
+        if authorized && !vault_exists {
             if let Some(tg) = self.tg.as_mut() {
                 // Hanya mencari, tidak membuat channel. Semua channel
                 // privat berjudul sama (utama + arsip) diperiksa: isi
@@ -1071,21 +1081,18 @@ impl PrivateCore {
                 // channel lain yang bisa dibuka; errornya hanya
                 // naik bila tidak ada vault yang berhasil dibuka,
                 // dan tidak pernah berubah jadi vault kosong baru.
-                match Vault::header_exists(&probe).await {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(e) => {
-                        saw_header = true;
-                        if fatal_error.is_none() {
-                            fatal_error = Some(e);
-                        }
-                        continue;
-                    }
-                }
-                saw_header = true;
+                // Tanpa pindaian header terpisah: open_existing
+                // memindai channel sekali untuk header+manifest.
+                // NotFound berarti channel ini tidak berisi brankas.
                 match Vault::open_existing(probe, &passphrase, &index_path, &work_dir).await {
-                    Ok(vault) => opened_vaults.push(vault),
+                    Ok(vault) => {
+                        saw_header = true;
+                        opened_vaults.push(vault);
+                    }
                     Err(e) => {
+                        if !matches!(e, Error::NotFound(_)) {
+                            saw_header = true;
+                        }
                         if candidate_open_failure_is_fatal(&e) && fatal_error.is_none() {
                             fatal_error = Some(e);
                         } else if last_error.is_none() {
@@ -1740,7 +1747,6 @@ impl PrivateCore {
         Ok(())
     }
 
-
     /// Ganti passphrase brankas yang sedang terbuka. Passphrase
     /// sekarang wajib cocok; isi berkas tidak dienkripsi ulang,
     /// hanya kunci berkas + manifest dibungkus ulang. Mengembalikan
@@ -1771,11 +1777,7 @@ impl PrivateCore {
 
     /// Ganti nama berkas/folder. Nama bentrok di folder yang sama
     /// ditolak; isi dan kunci berkas tidak berubah.
-    pub async fn rename_entry(
-        &mut self,
-        entry_id: String,
-        new_name: String,
-    ) -> Result<FileEntry> {
+    pub async fn rename_entry(&mut self, entry_id: String, new_name: String) -> Result<FileEntry> {
         let vault = self.vault_mut()?;
         vault.rename(&entry_id, new_name.trim()).await?;
         let entry = Self::entry_or_err(vault, &entry_id);
@@ -1796,6 +1798,20 @@ impl PrivateCore {
         let entry = Self::entry_or_err(vault, &entry_id);
         self.remember_open_vault();
         entry
+    }
+
+    /// Pindah banyak berkas/folder sekaligus ke folder yang sama
+    /// (`None` = root), atomik dan satu unggahan manifest.
+    /// Mengembalikan jumlah entri yang dipindah.
+    pub async fn move_entries(
+        &mut self,
+        entry_ids: Vec<String>,
+        new_parent_id: Option<String>,
+    ) -> Result<usize> {
+        let vault = self.vault_mut()?;
+        let count = vault.move_many(&entry_ids, new_parent_id).await?;
+        self.remember_open_vault();
+        Ok(count)
     }
 
     /// Unduh folder beserta subfoldernya sebagai satu berkas ZIP
@@ -1894,10 +1910,18 @@ mod tests {
     fn thumbnail_backfill_eligible_covers_old_media_only() {
         assert!(thumbnail_backfill_eligible("video/mp4", 10_000_000, false));
         assert!(thumbnail_backfill_eligible("audio/mpeg", 5_000_000, false));
-        assert!(thumbnail_backfill_eligible("application/pdf", 5_000_000, false));
+        assert!(thumbnail_backfill_eligible(
+            "application/pdf",
+            5_000_000,
+            false
+        ));
         assert!(thumbnail_backfill_eligible("image/jpeg", 50_000_000, false));
         assert!(!thumbnail_backfill_eligible("video/mp4", 10_000_000, true));
-        assert!(!thumbnail_backfill_eligible("application/zip", 10_000_000, false));
+        assert!(!thumbnail_backfill_eligible(
+            "application/zip",
+            10_000_000,
+            false
+        ));
         assert!(!thumbnail_backfill_eligible(
             "video/mp4",
             PREVIEW_MAX_BYTES + 1,
@@ -2237,7 +2261,7 @@ mod tests {
         assert!(candidate_open_failure_is_fatal(&Error::Manifest(
             "rusak".into()
         )));
-        assert!(candidate_open_failure_is_fatal(&Error::NotFound(
+        assert!(!candidate_open_failure_is_fatal(&Error::NotFound(
             "header".into()
         )));
     }

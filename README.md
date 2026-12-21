@@ -78,19 +78,41 @@ Header hanya berisi salt dan verifier, bukan kunci.
    tersimpan, dan tampilan berkas juga berlaku di dalam folder. Ikon
    folder selalu biru aksen di semua mode.
 
-Menu titik tiga tiap berkas dan folder berisi: lihat, ganti nama,
-pindah ke folder lain, pilih, dan hapus. Berkas diunduh sebagai
-berkas biasa. Folder diunduh sebagai satu ZIP beserta subfoldernya.
-Seleksi banyak berkas juga tersedia. Tombol + biru di tengah
+Menu titik tiga tiap berkas dan folder berisi: lihat,
+ganti nama, pindah ke folder lain, pilih, dan hapus. Titik
+tiganya selalu menurun, di tampilan kisi maupun daftar. Di
+kisi titik tiga sejajar nama berkas di bawah thumbnail, jadi
+thumbnail tidak tertimpa. Berkas diunduh sebagai
+berkas biasa. Folder diunduh sebagai satu ZIP beserta
+subfoldernya. Tekan lama
+berkas atau folder untuk masuk mode pilih tanpa titik tiga, ketuk
+item lain untuk menambah pilihan, lalu pindah, unduh, atau hapus
+semuanya sekaligus dari bar pilihan dua baris: jumlah terpilih
+dan Batal di baris atas, tiga aksi sama lebar di baris bawah. Pindah banyak item berjalan
+atomik dalam satu unggahan manifest. Satu nama bentrok di folder
+tujuan membatalkan semuanya. Tombol + biru di tengah
 navigasi bawah (Berkas, Transfer, +, Kunci, Pengaturan) hanya untuk
 unggah berkas dan buat folder baru.
+
+Animasi splash (logo membesar, nama mengetik, logo + nama
+terbang ke header) tidak langsung jalan saat aplikasi dibuka.
+Selama sidik jari/PIN ditunggu, layar putih statis dengan logo
+diam. Animasi baru jalan sesudah sidik jari/PIN berhasil
+terbaca. Bila tidak ada passphrase tersimpan, atau sidik jari
+batal/gagal, animasi jalan menuju layar berikutnya seperti
+biasa.
 
 Tombol kembali Android mundur selangkah. Preview, modal, dan panel
 ditutup dulu. Tab Pengaturan dan Transfer kembali ke Berkas. Di
 dalam folder, tombol kembali menuju beranda. Di beranda, tombol
-kembali berperilaku bawaan, yaitu keluar. Mekanismenya satu entri
-history penjaga dan `popstate`, memakai perilaku back bawaan
-WebView Tauri.
+kembali berperilaku bawaan, yaitu keluar. Ketuk Berkas di navigasi
+bawah juga selalu pulang ke halaman awal, termasuk dari dalam
+folder. Mekanismenya callback back native di `MainActivity` yang
+memanggil `window.__privateHandleBack()` di frontend, karena
+TauriActivity mematikan penanganan back bawaan Wry sehingga
+penjaga history WebView saja membuat back langsung menutup
+aplikasi. Penjaga history tetap dipakai untuk back browser di
+demo.
 
 Ketuk gambar untuk membuka preview layar penuh gelap. Gambar bisa
 digeser ke gambar lain di folder yang sama dan di-zoom dengan cubit
@@ -216,9 +238,12 @@ yang memakainya.
 Passphrase hilang tanpa cadangan berarti data hilang. Pengembang
 tidak bisa membantu, karena tidak ada salinan kunci di server. Buat
 cadangan passphrase terenkripsi di Pengaturan, bagian Brankas,
-sesudah mengaktifkan Ingat passphrase. Sidik jari atau PIN membuka
-passphrase di HP, lalu passphrase dienkripsi lagi dengan kata sandi
-cadangan terpisah sebelum berkas diunduh. Berkas cadangan tidak
+sesudah mengaktifkan Ingat passphrase. Kata sandi cadangan dibuat
+sendiri di modal unduh cadangan itu, bukan diatur di tempat lain.
+PIN dan sidik jari adalah kunci layar HP yang diatur di
+Pengaturan Android, bukan di Private, dan hanya dipakai untuk
+verifikasi. Sesudah verifikasi, passphrase dienkripsi lagi dengan
+kata sandi cadangan itu sebelum berkas diunduh. Berkas cadangan tidak
 berisi passphrase polos. Bila lupa passphrase, di layar buka
 brankas pilih Pulihkan dari cadangan, pilih berkas itu, lalu isi
 kata sandi cadangannya. Simpan berkas dan kata sandi cadangan
@@ -369,8 +394,14 @@ satu. Ganti nama dan pindah menolak nama bentrok di folder tujuan.
 Folder tidak bisa dipindah ke dirinya atau subfoldernya.
 
 Penemuan brankas memindai caption dan nama berkas dokumen channel
-setiap membuka brankas atau memeriksa status. Brankas yang sangat
-besar akan terasa lambat dibuka. Riwayat dokumen manifest lama
+sekali setiap membuka brankas. Pindaian yang sama dipakai untuk
+header dan manifest, dan hanya revisi manifest tertinggi yang
+diunduh lebih dulu. Revisi lama baru diperiksa bila revisi
+tertinggi kosong atau gagal dibaca, sebagai jalan pemulihan.
+Status awal memakai penanda brankas terakhir di perangkat, jadi
+prompt sidik jari tidak menunggu pindaian channel. Brankas yang
+sangat besar tetap bisa terasa lambat dibuka. Riwayat dokumen
+manifest lama
 sengaja disimpan di channel sebagai jalan pemulihan. Reset brankas
 membersihkan semuanya. Ganti passphrase menghapus header dan revisi
 manifest lama agar passphrase lama tidak bisa membuka lagi.

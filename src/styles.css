@@ -2000,3 +2000,54 @@ html,body{background:var(--page);color:var(--text)}
    menunya terbuka agar sheet tidak tertutup bagian sesudahnya. */
 .entry-list:has(.entry-menu),.entry-grid:has(.entry-menu){position:relative;z-index:60}
 .entry-row:has(.entry-menu),.entry-card:has(.entry-menu){z-index:60}
+
+/* Tekan lama pilih + titik tiga di nama berkas.
+   Di kisi titik tiga kesamping (horizontal), kotak 26x18,
+   sejajar baris nama di BAWAH thumbnail sehingga thumbnail
+   tidak tertimpa/terganggu. Di tampilan daftar/teks titik
+   tiga menurun (vertikal) saja, kotak 18x26. */
+.dots-button{width:26px;height:18px;min-width:26px;min-height:18px;padding:0;border:1px solid var(--border);border-radius:6px;background:var(--surface-hover);color:var(--muted);box-shadow:none}
+.card-menu{top:123px;right:8px}
+.card-menu .dots-button{width:26px;height:18px}
+.entry-row .dots-button,.dots-button.dots-vertical{width:18px;height:26px;min-width:18px;min-height:26px}
+.entry-card-main strong{padding:0 30px 0 2px;box-sizing:border-box;text-align:left}
+.entry-card-main small{text-align:left;padding-left:2px}
+.entry-main,.entry-card-main{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:pan-y}
+.selection-bar{gap:4px;padding:8px}
+.selection-bar strong{font-size:14px}
+.selection-action{padding:9px 8px;font-size:13px;white-space:nowrap}
+@media (max-width:400px){
+  .selection-action{padding:9px 6px;gap:4px}
+  .selection-bar strong{font-size:13px}
+}
+
+/* Bar pilihan dua baris + titik tiga menurun di semua tampilan.
+   Bar lama satu baris (X, jumlah, Pindah, Unduh, Hapus) sempit
+   dan menempel di HP. Sekarang baris atas jumlah + Batal, baris
+   bawah tiga aksi sama lebar persis. Titik tiga selalu menurun
+   18x26, termasuk kisi; di kisi tetap sejajar nama di bawah
+   thumbnail, thumbnail tidak tertimpa. */
+.selection-bar{display:block;padding:10px 12px 12px}
+.selection-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+.selection-head strong{font-size:15px;white-space:nowrap}
+.selection-cancel{display:inline-flex;align-items:center;gap:5px;border:none;background:rgba(255,255,255,.12);color:#fff;border-radius:var(--r-sm);padding:7px 12px;font-weight:600;font-size:13px;cursor:pointer}
+.selection-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.selection-action{justify-content:center;min-height:48px;padding:10px 6px;font-size:14px;white-space:nowrap;cursor:pointer}
+.dots-button,.card-menu .dots-button,.entry-row .dots-button{width:18px;height:26px;min-width:18px;min-height:26px}
+.card-menu{top:121px;right:8px}
+.entry-card-main strong{padding:0 24px 0 2px}
+@media (max-width:400px){
+  .selection-action{padding:10px 4px;gap:5px;font-size:13px}
+  .selection-head strong{font-size:14px}
+}
+
+/* Fase hold splash: menunggu sidik jari/PIN berhasil terbaca.
+   Layar putih statis, logo diam, nama/tagline belum tampil;
+   animasi membesar + mengetik baru jalan sesudahnya. */
+.curtain-hold .curtain-tile{animation:none}
+.curtain-hold .curtain-name span{animation:none;opacity:0}
+.curtain-hold .curtain-tag{animation:none;opacity:0}
+
+/* Langkah kata sandi cadangan di modal: bernomor, jelas di mana diatur. */
+.backup-steps{margin:0 0 14px;padding-left:20px;display:flex;flex-direction:column;gap:6px;font-size:14px;line-height:1.45;color:var(--muted)}
+.backup-steps li::marker{color:var(--accent);font-weight:700}

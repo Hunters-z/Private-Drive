@@ -324,7 +324,6 @@ async fn passphrase_remember_clear(
     }
 }
 
-
 /// Tulis berkas cadangan passphrase yang SUDAH terenkripsi frontend
 /// (AES-256-GCM, kata sandi cadangan terpisah) ke path pilihan
 /// pengguna dari dialog simpan. Backend tidak menerima passphrase
@@ -369,12 +368,20 @@ fn remove_copied_cache(cache_file: &std::path::Path) {
 /// (gambar/video frame/sampul audio/PDF, maks 320px). `None` bila tidak bisa /
 /// gagal: unggahan tetap jalan tanpa thumbnail.
 #[cfg(target_os = "android")]
-async fn make_thumbnail(app: &tauri::AppHandle, path: &std::path::Path) -> Option<std::path::PathBuf> {
+async fn make_thumbnail(
+    app: &tauri::AppHandle,
+    path: &std::path::Path,
+) -> Option<std::path::PathBuf> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if !["jpg","jpeg","png","webp","bmp","gif","heic","heif","mp4","mov","mkv","webm","avi","m4v","3gp","mp3","m4a","aac","ogg","flac","wav","pdf"].contains(&ext.as_str()) {
+    if ![
+        "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif", "mp4", "mov", "mkv", "webm",
+        "avi", "m4v", "3gp", "mp3", "m4a", "aac", "ogg", "flac", "wav", "pdf",
+    ]
+    .contains(&ext.as_str())
+    {
         return None;
     }
     let made: CopiedFile = app
@@ -417,9 +424,7 @@ fn progress_channel(
         };
         let prev_percent = last_percent.swap(percent, Ordering::Relaxed);
         let prev_done = last_done.swap(progress.done_bytes, Ordering::Relaxed);
-        if percent != prev_percent
-            || progress.done_bytes.saturating_sub(prev_done) >= 1024 * 1024
-        {
+        if percent != prev_percent || progress.done_bytes.saturating_sub(prev_done) >= 1024 * 1024 {
             let _ = channel.send(UploadProgress {
                 done_bytes: progress.done_bytes,
                 total_bytes: progress.total_bytes,
@@ -457,7 +462,9 @@ async fn upload_file(
             .upload_file_with_progress(
                 cache_file.to_string_lossy().into_owned(),
                 folder_id,
-                thumb_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                thumb_file
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
                 on_progress,
             )
             .await
@@ -486,7 +493,9 @@ async fn upload_file(
         .upload_file_with_progress(
             local_path,
             folder_id,
-            thumb_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            thumb_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             on_progress,
         )
         .await
@@ -517,10 +526,7 @@ async fn download_file(
 /// Dekripsi sementara berkas gambar/suara/video untuk preview di
 /// dalam aplikasi. Salinannya di folder privat aplikasi.
 #[tauri::command]
-async fn preview_file(
-    state: State<'_, AppState>,
-    file_id: String,
-) -> Result<PreviewFile, String> {
+async fn preview_file(state: State<'_, AppState>, file_id: String) -> Result<PreviewFile, String> {
     state
         .core
         .lock()
@@ -625,7 +631,6 @@ async fn clear_previews(state: State<'_, AppState>) -> Result<(), String> {
     state.core.lock().await.clear_previews().await.map_err(err)
 }
 
-
 /// Ganti nama berkas/folder.
 /// Kontrak: `rename_entry {entryId, newName}` -> `FileEntry`.
 #[tauri::command]
@@ -656,6 +661,23 @@ async fn move_entry(
         .lock()
         .await
         .move_entry(entry_id, new_parent_id)
+        .await
+        .map_err(err)
+}
+
+/// Pindah banyak berkas/folder sekaligus ke folder yang sama.
+/// Kontrak: `move_entries {entryIds, newParentId}` -> jumlah entri.
+#[tauri::command]
+async fn move_entries(
+    state: State<'_, AppState>,
+    entry_ids: Vec<String>,
+    new_parent_id: Option<String>,
+) -> Result<usize, String> {
+    state
+        .core
+        .lock()
+        .await
+        .move_entries(entry_ids, new_parent_id)
         .await
         .map_err(err)
 }
@@ -740,7 +762,13 @@ async fn add_account(
     state: State<'_, AppState>,
     label: Option<String>,
 ) -> Result<AccountsState, String> {
-    state.core.lock().await.add_account(label).await.map_err(err)
+    state
+        .core
+        .lock()
+        .await
+        .add_account(label)
+        .await
+        .map_err(err)
 }
 
 /// Ganti akun aktif (vault akun lama dikunci).
@@ -939,6 +967,7 @@ pub fn run() {
             clear_previews,
             rename_entry,
             move_entry,
+            move_entries,
             download_folder,
             change_passphrase,
             delete_file,

@@ -35,6 +35,7 @@ import incognitoIcon from './assets/incognito.png';
  *   clear_previews    {} (hapus salinan preview sementara)
  *   rename_entry      { entryId, newName } -> FileEntry
  *   move_entry        { entryId, newParentId: string | null } -> FileEntry
+ *   move_entries      { entryIds: string[], newParentId } -> jumlah (atomik)
  *   download_folder   { folderId, destPath } -> path akhir (ZIP)
  *   change_passphrase { currentPassphrase, newPassphrase } -> peringatan|null
  *   delete_file       { fileId: string }
@@ -279,7 +280,7 @@ const ICON_PATHS = {
   shield: 'M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3zM9.5 12l2 2 3.5-4',
   drive: 'M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5zM4 15h16M7.5 18h.01',
   incognito: 'M7 3h10v6H7zM3 11h18M5.5 14h4.5v3.5H5.5zM14 14h4.5v3.5H14zM10 15.2h4',
-  dots: 'M12 5h.01M12 12h.01M12 19h.01',
+  dots: 'M5 12h.01M12 12h.01M19 12h.01',
   chevronRight: 'm9 5 7 7-7 7',
   chevronLeft: 'm15 5-7 7 7 7',
   image: 'M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5zM4 16l5-5 3 3 3-3 5 5M9 8h.01',
@@ -307,13 +308,15 @@ const ICON_PATHS = {
 };
 
 function Icon({ name, size = 18 }) {
-  if (name === 'dots') {
-    // Titik tiga terisi penuh agar jelas terlihat (garis .01 terlalu kecil).
+  if (name === 'dots' || name === 'dotsVertical') {
+    // Titik tiga terisi penuh agar jelas, selalu menurun
+    // (vertikal) di kisi maupun daftar/teks.
+    const vertical = name === 'dotsVertical';
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
-        <circle cx="12" cy="5.5" r="1.35" />
+        <circle cx={vertical ? 12 : 5.5} cy={vertical ? 5.5 : 12} r="1.35" />
         <circle cx="12" cy="12" r="1.35" />
-        <circle cx="12" cy="18.5" r="1.35" />
+        <circle cx={vertical ? 12 : 18.5} cy={vertical ? 18.5 : 12} r="1.35" />
       </svg>
     );
   }
@@ -694,11 +697,31 @@ export default function App() {
   // pertama (elemen bersama/FLIP terukur, bukan lembar naik).
   // Sekali saat buka, bukan tiap pindah layar. Mati saat
   // reduced-motion.
+  // Animasi splash TIDAK langsung jalan saat aplikasi dibuka.
+  // Di HP asli fase awal 'hold': layar putih statis, logo diam,
+  // nama belum mengetik. Animasi baru dimulai sesudah sidik
+  // jari/PIN berhasil terbaca (handleRememberUnlock), atau
+  // sesudah jelas tidak ada sidik jari yang ditunggu (tidak ada
+  // passphrase tersimpan, layar setup/telepon, brankas sudah
+  // terbuka, atau sidik jari batal/gagal). Demo langsung splash
+  // seperti biasa; ?sidik=1 pratinjau fase hold.
+  const demoSidikPreview =
+    demo && new URLSearchParams(window.location.search).has('sidik');
   const [curtainPhase, setCurtainPhase] = useState(() =>
     window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
       ? 'done'
-      : 'splash',
+      : demo && !demoSidikPreview
+        ? 'splash'
+        : 'hold',
   );
+  const curtainPhaseRef = useRef(curtainPhase);
+  curtainPhaseRef.current = curtainPhase;
+  function startCurtain() {
+    if (curtainPhaseRef.current !== 'hold') return;
+    setCurtainMinDone(false);
+    setSharedFlight(null);
+    setCurtainPhase('splash');
+  }
   const [curtainMinDone, setCurtainMinDone] = useState(false);
   // Shared element: rect logo/nama splash dan tujuan brand header,
   // diukur sesaat sebelum terbang supaya mendarat persis.
@@ -721,8 +744,7 @@ export default function App() {
     if (curtainPhase !== 'splash') return undefined;
     const timer = setTimeout(() => setCurtainMinDone(true), 2100);
     return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [curtainPhase]);
 
   useEffect(() => {
     if (curtainPhase !== 'splash' || !curtainMinDone || booting) return;
@@ -931,6 +953,8 @@ export default function App() {
   const [entryAction, setEntryAction] = useState(null); // entri rename/pindah
   const [renameInput, setRenameInput] = useState('');
   const [moveTargetId, setMoveTargetId] = useState('root');
+  const [moveSelection, setMoveSelection] = useState(false); // pindah banyak terpilih
+  const longPressRef = useRef(null); // { timer, id, x, y, firedAt }
   const [tab, setTab] = useState('berkas'); // berkas | transfer | pengaturan
   const [selectedIds, setSelectedIds] = useState([]);
   const [menuId, setMenuId] = useState(null);
@@ -1134,6 +1158,22 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Jembatan tombol kembali Android: TauriActivity mematikan
+  // penanganan back bawaan Wry (handleBackNavigation=false), jadi
+  // penjaga history saja tidak cukup di HP asli — back langsung
+  // menutup aplikasi. MainActivity menangkap back secara native
+  // lalu memanggil fungsi ini; true = sudah mundur selangkah di
+  // dalam aplikasi, false = memang di beranda, boleh keluar.
+  useEffect(() => {
+    window.__privateHandleBack = () => {
+      const state = backStateRef.current;
+      if (!isBackable(state)) return false;
+      stepBack(state);
+      return true;
+    };
+    return () => { delete window.__privateHandleBack; };
+  });
+
   // Tema yang benar-benar tampil (system sudah diterjemahkan), untuk
   // ikon matahari/bulan di header.
   const [resolvedTheme, setResolvedTheme] = useState('light');
@@ -1215,6 +1255,20 @@ export default function App() {
     loadProfile();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screen, activeAccountId]);
+
+  // Tidak ada sidik jari yang ditunggu (layar setup/telepon, atau
+  // brankas sudah terbuka): animasi splash boleh jalan sesudah
+  // cek awal backend selesai.
+  useEffect(() => {
+    if (demoSidikPreview) {
+      window.__privateFingerprintSuccess = () => startCurtain();
+      return;
+    }
+    if (curtainPhase === 'hold' && !booting && screen !== 'passphrase') {
+      startCurtain();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [curtainPhase, booting, screen]);
 
   // Keyboard untuk preview layar penuh (desktop/demo): Esc tutup,
   // panah geser gambar. Zoom hanya lewat cubit (pinch).
@@ -1311,7 +1365,7 @@ export default function App() {
     const shared = curtainPhase === 'shared';
     return (
       <div
-        className={`curtain${shared ? ' curtain-shared' : ''}`}
+        className={`curtain${shared ? ' curtain-shared' : ''}${curtainPhase === 'hold' ? ' curtain-hold' : ''}`}
         aria-hidden="true"
       >
         <div className="curtain-center">
@@ -1366,7 +1420,7 @@ export default function App() {
   }
 
   function curtainContentClass(base) {
-    if (curtainPhase === 'splash') return `${base} curtain-content curtain-wait`;
+    if (curtainPhase === 'splash' || curtainPhase === 'hold') return `${base} curtain-content curtain-wait`;
     if (curtainPhase === 'shared')
       return `${base} curtain-content curtain-shared-content`;
     return base;
@@ -1572,6 +1626,10 @@ export default function App() {
               activeAccountId && demoRememberRef.current[activeAccountId],
             ),
           });
+          if (demoSidikPreview) {
+            // Pratinjau: animasi menunggu sidik jari berhasil.
+            window.__privateFingerprintSuccess = () => startCurtain();
+          }
         }
         return;
       }
@@ -1582,6 +1640,10 @@ export default function App() {
         });
         if (cancelled || !status) return;
         setRememberStatus(status);
+        if (!status.stored || passphraseMode !== 'unlock') {
+          // Tidak ada sidik jari yang ditunggu: animasi jalan.
+          startCurtain();
+        }
         if (
           status.stored &&
           passphraseMode === 'unlock' &&
@@ -1621,9 +1683,15 @@ export default function App() {
       setBusy(false);
       goTo('manager');
       setNotice('');
+      // Sidik jari/PIN berhasil terbaca: animasi baru jalan
+      // sekarang, logo + nama terbang ke header beranda.
+      startCurtain();
     } catch (err) {
       fail(`${err?.message || err}`);
       refreshRememberStatus();
+      // Sidik jari batal/gagal: jangan tahan layar statis,
+      // animasi jalan menuju layar passphrase untuk mengetik.
+      startCurtain();
     }
   }
 
@@ -2812,18 +2880,48 @@ export default function App() {
   function openMove(entry) {
     setMenuId(null);
     setError('');
+    setMoveSelection(false);
     setEntryAction(entry);
     const parentId = entry.kind === 'folder' ? entry.parentId : entry.folderId;
     setMoveTargetId(parentId || 'root');
     setModal('move');
   }
 
+  // Pindah banyak berkas/folder terpilih sekaligus (tekan lama
+  // untuk memilih, lalu tombol Pindah di bar pilihan).
+  function openMoveSelected() {
+    if (selectedIds.length === 0) return;
+    setMenuId(null);
+    setError('');
+    setEntryAction(null);
+    setMoveSelection(true);
+    setMoveTargetId(activeFolder === 'all' ? 'root' : activeFolder);
+    setModal('move');
+  }
+
   async function handleMove(event) {
     event.preventDefault();
-    if (!entryAction) return;
+    if (!entryAction && !moveSelection) return;
     const newParentId = moveTargetId === 'root' ? null : moveTargetId;
+    const targetName = newParentId ? folderNameById(newParentId) : 'Berkas';
     setBusy(true); setError('');
     try {
+      if (moveSelection) {
+        const ids = [...selectedIds];
+        if (!demo) {
+          // Satu panggilan atomik + satu unggahan manifest untuk
+          // semuanya; satu nama bentrok membatalkan semua.
+          await callBackend('move_entries', { entryIds: ids, newParentId });
+          await loadLibrary();
+        } else {
+          const idSet = new Set(ids);
+          setFolders((current) => current.map((f) => (idSet.has(f.id) ? { ...f, parentId: newParentId } : f)));
+          setFiles((current) => current.map((f) => (idSet.has(f.id) ? { ...f, folderId: newParentId } : f)));
+        }
+        setModal(null); setMoveSelection(false); setSelectedIds([]);
+        showNotice(`${ids.length} item dipindah ke ${targetName}.`);
+        return;
+      }
       if (!demo) {
         await callBackend('move_entry', { entryId: entryAction.id, newParentId });
         await loadLibrary();
@@ -2832,7 +2930,6 @@ export default function App() {
       } else {
         setFiles((current) => current.map((f) => (f.id === entryAction.id ? { ...f, folderId: newParentId } : f)));
       }
-      const targetName = newParentId ? folderNameById(newParentId) : 'Berkas';
       setModal(null); setEntryAction(null); setSelectedIds([]);
       showNotice(`"${entryAction.name}" dipindah ke ${targetName}.`);
     } catch (err) {
@@ -2996,6 +3093,22 @@ export default function App() {
   const totalSize = files.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
   const activeTransfers = transfers.filter((item) => item.status === 'berjalan').length;
   const selectedFiles = files.filter((file) => selectedIds.includes(file.id));
+  const selectedEntries = [...folders, ...files].filter((entry) =>
+    selectedIds.includes(entry.id),
+  );
+
+  // Ketuk Berkas di navigasi bawah selalu pulang ke halaman awal:
+  // keluar folder, bersihkan pencarian/filter/pilihan. Sebelumnya
+  // hanya ganti tab, jadi dari dalam folder tampilannya tidak berubah.
+  function goHome() {
+    setTab('berkas');
+    setActiveFolder('all');
+    setQuery('');
+    setCategory('semua');
+    setSelectedIds([]);
+    setMenuId(null);
+    setFabOpen(false);
+  }
 
   function openFolder(folderId) {
     setActiveFolder(folderId || 'all');
@@ -3012,26 +3125,90 @@ export default function App() {
     setMenuId(null);
   }
 
+  // Tekan lama berkas/folder = masuk mode pilih tanpa titik tiga.
+  // Ketuk berikutnya menambah/mengurangi pilihan. Gerakan geser
+  // (scroll) membatalkan; klik sesudah tekan lama ditelan agar
+  // berkas tidak ikut terbuka.
+  function entryPressHandlers(entry) {
+    const clear = () => {
+      if (longPressRef.current?.timer) {
+        window.clearTimeout(longPressRef.current.timer);
+        longPressRef.current.timer = null;
+      }
+    };
+    return {
+      onPointerDown: (event) => {
+        if (event.button !== undefined && event.button !== 0) return;
+        clear();
+        const press = {
+          timer: null,
+          id: entry.id,
+          x: event.clientX,
+          y: event.clientY,
+          firedAt: 0,
+        };
+        press.timer = window.setTimeout(() => {
+          press.timer = null;
+          press.firedAt = Date.now();
+          try { navigator.vibrate?.(15); } catch { /* getar opsional */ }
+          setMenuId(null);
+          setSelectedIds((current) =>
+            current.includes(entry.id) ? current : [...current, entry.id],
+          );
+        }, 450);
+        longPressRef.current = press;
+      },
+      onPointerMove: (event) => {
+        const press = longPressRef.current;
+        if (!press || press.id !== entry.id || !press.timer) return;
+        if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) clear();
+      },
+      onPointerUp: clear,
+      onPointerLeave: clear,
+      onPointerCancel: clear,
+      onContextMenu: (event) => event.preventDefault(),
+    };
+  }
+
+  function entryClick(entry) {
+    const press = longPressRef.current;
+    if (press && press.id === entry.id && press.firedAt && Date.now() - press.firedAt < 700) {
+      press.firedAt = 0;
+      return; // klik sisa tekan lama: jangan buka berkas/folder
+    }
+    if (selectedIds.length > 0) toggleSelect(entry.id);
+    else if (entry.kind === 'folder') openFolder(entry.id);
+    else if (previewKind(entry)) openPreview(entry);
+    else setMenuId(menuId === entry.id ? null : entry.id);
+  }
+
   async function handleDeleteSelected() {
-    if (selectedFiles.length === 0) return;
+    if (selectedEntries.length === 0) return;
     setBusy(true);
     setError('');
     try {
       if (!demo) {
-        for (const file of selectedFiles) {
+        for (const entry of selectedEntries) {
           // eslint-disable-next-line no-await-in-loop
-          await callBackend('delete_file', { fileId: file.id });
+          await callBackend('delete_file', { fileId: entry.id });
         }
         await loadLibrary();
       } else {
-        const ids = new Set(selectedFiles.map((file) => file.id));
-        setFiles((current) => current.filter((file) => !ids.has(file.id)));
+        const ids = new Set(selectedEntries.map((entry) => entry.id));
+        // Folder terpilih ikut menghapus isinya di demo.
+        for (const entry of selectedEntries) {
+          if (entry.kind === 'folder') {
+            for (const id of folderDescendantIds(entry.id)) ids.add(id);
+          }
+        }
+        setFolders((current) => current.filter((folder) => !ids.has(folder.id)));
+        setFiles((current) => current.filter((file) => !ids.has(file.id) && !ids.has(file.folderId)));
       }
-      showNotice(`${selectedFiles.length} berkas dihapus.`);
+      showNotice(`${selectedEntries.length} item dihapus.`);
       setSelectedIds([]);
       setModal(null);
     } catch (err) {
-      setError(`Gagal menghapus berkas terpilih: ${err?.message || err}`);
+      setError(`Gagal menghapus item terpilih: ${err?.message || err}`);
     } finally {
       setBusy(false);
     }
@@ -3405,7 +3582,7 @@ export default function App() {
         <form className="auth-form reset-vault" onSubmit={handleRecovery}>
           <div className="encryption-note">
             <Icon name="shield" size={20} />
-            <p>Pilih berkas cadangan terenkripsi, lalu isi kata sandi cadangannya. Passphrase tidak ditampilkan; brankas langsung dibuka bila benar.</p>
+            <p>Pilih berkas cadangan terenkripsi, lalu isi kata sandi cadangan yang Anda buat sendiri saat cadangan itu diunduh di Pengaturan. Bukan PIN HP dan bukan passphrase. Passphrase tidak ditampilkan; brankas langsung dibuka bila benar.</p>
           </div>
           <div className="field">
             <label htmlFor="recovery-file">Berkas cadangan</label>
@@ -3416,7 +3593,7 @@ export default function App() {
             id: 'recovery-password', label: 'Kata sandi cadangan', value: recoveryPassword,
             onChange: setRecoveryPassword, show: showPassphrase,
             onToggle: () => setShowPassphrase((value) => !value),
-            autoComplete: 'current-password', placeholder: 'Kata sandi saat cadangan dibuat',
+            autoComplete: 'current-password', placeholder: 'Kata sandi yang dibuat saat unduh cadangan',
           })}
           <button type="submit" className="button button-primary button-block" disabled={busy}>
             {busy ? 'Memulihkan…' : 'Pulihkan dan buka brankas'}
@@ -3547,12 +3724,14 @@ export default function App() {
         <button type="button" onClick={() => openMove(entry)}>
           <Icon name="move" size={17} /> Pindah ke…
         </button>
-        {entry.kind !== 'folder' ? (
-          <button type="button" onClick={() => toggleSelect(entry.id)}>
-            <Icon name="check" size={17} />
-            {selectedIds.includes(entry.id) ? 'Batalkan pilihan' : 'Pilih berkas'}
-          </button>
-        ) : null}
+        <button type="button" onClick={() => toggleSelect(entry.id)}>
+          <Icon name="check" size={17} />
+          {selectedIds.includes(entry.id)
+            ? 'Batalkan pilihan'
+            : entry.kind === 'folder'
+              ? 'Pilih folder'
+              : 'Pilih berkas'}
+        </button>
         <button
           type="button"
           className="danger"
@@ -3575,13 +3754,10 @@ export default function App() {
         <button
           type="button"
           className="entry-main"
-          onClick={() => {
-            if (selectedIds.length > 0 && entry.kind !== 'folder') toggleSelect(entry.id);
-            else if (entry.kind === 'folder') openFolder(entry.id);
-            else if (previewKind(entry)) openPreview(entry);
-            else setMenuId(menuId === entry.id ? null : entry.id);
-          }}
+          {...entryPressHandlers(entry)}
+          onClick={() => entryClick(entry)}
           aria-label={entry.kind === 'folder' ? `Buka folder ${entry.name}` : entry.name}
+          aria-pressed={selectedIds.length > 0 ? selected : undefined}
         >
           {entryIcon(entry)}
           <span className="entry-text">
@@ -3598,12 +3774,12 @@ export default function App() {
         <span className="entry-menu-wrap">
           <button
             type="button"
-            className="icon-button dots-button"
+            className="icon-button dots-button dots-vertical"
             onClick={() => setMenuId(menuId === entry.id ? null : entry.id)}
             aria-label={`Menu ${entry.name}`}
             aria-expanded={menuId === entry.id}
           >
-            <Icon name="dots" size={14} />
+            <Icon name="dotsVertical" size={16} />
           </button>
           {entryMenu(entry)}
         </span>
@@ -3618,13 +3794,10 @@ export default function App() {
         <button
           type="button"
           className="entry-card-main"
-          onClick={() => {
-            if (selectedIds.length > 0 && entry.kind !== 'folder') toggleSelect(entry.id);
-            else if (entry.kind === 'folder') openFolder(entry.id);
-            else if (previewKind(entry)) openPreview(entry);
-            else setMenuId(menuId === entry.id ? null : entry.id);
-          }}
+          {...entryPressHandlers(entry)}
+          onClick={() => entryClick(entry)}
           aria-label={entry.kind === 'folder' ? `Buka folder ${entry.name}` : entry.name}
+          aria-pressed={selectedIds.length > 0 ? selected : undefined}
         >
           {entryIcon(entry, true)}
           <strong title={entry.name}>{entry.name}</strong>
@@ -3636,12 +3809,12 @@ export default function App() {
         <span className="entry-menu-wrap card-menu">
           <button
             type="button"
-            className="icon-button dots-button"
+            className="icon-button dots-button dots-vertical"
             onClick={() => setMenuId(menuId === entry.id ? null : entry.id)}
             aria-label={`Menu ${entry.name}`}
             aria-expanded={menuId === entry.id}
           >
-            <Icon name="dots" size={14} />
+            <Icon name="dotsVertical" size={16} />
           </button>
           {entryMenu(entry)}
         </span>
@@ -4386,8 +4559,8 @@ export default function App() {
                   <strong>Cadangan passphrase terenkripsi</strong>
                   <small>
                     {rememberStatus.stored
-                      ? 'Unduh sesudah sidik jari/PIN. Berkas terenkripsi kata sandi cadangan terpisah, bukan passphrase polos.'
-                      : 'Aktifkan Ingat passphrase dulu agar cadangan bisa dibuat sesudah sidik jari/PIN.'}
+                      ? 'Ketuk untuk membuat kata sandi cadangan sendiri di sini, lalu unduh berkasnya sesudah sidik jari/PIN. PIN itu kunci layar HP, diatur di Pengaturan Android, bukan di Private.'
+                      : 'Aktifkan Ingat passphrase dulu. Kata sandi cadangan nanti dibuat sendiri saat mengunduh cadangan; PIN kunci layar HP diatur di Pengaturan Android.'}
                   </small>
                 </span>
                 <Icon name="chevronRight" size={18} />
@@ -4419,30 +4592,45 @@ export default function App() {
       />
 
       {selectedIds.length > 0 && tab === 'berkas' ? (
-        <div className="selection-bar" role="toolbar" aria-label="Berkas terpilih">
-          <button
-            type="button"
-            className="icon-button"
-            onClick={() => setSelectedIds([])}
-            aria-label="Batalkan pilihan"
-          >
-            <Icon name="x" size={19} />
-          </button>
-          <strong>{selectedIds.length} terpilih</strong>
-          <button
-            type="button"
-            className="selection-action"
-            onClick={() => selectedFiles.forEach((file) => handleDownload(file))}
-          >
-            <Icon name="download" size={18} /> Unduh
-          </button>
-          <button
-            type="button"
-            className="selection-action danger"
-            onClick={() => setModal('delete-selected')}
-          >
-            <Icon name="trash" size={18} /> Hapus
-          </button>
+        <div className="selection-bar" role="toolbar" aria-label="Item terpilih">
+          <div className="selection-head">
+            <strong>{selectedIds.length} terpilih</strong>
+            <button
+              type="button"
+              className="selection-cancel"
+              onClick={() => setSelectedIds([])}
+            >
+              <Icon name="x" size={16} /> Batal
+            </button>
+          </div>
+          <div className="selection-actions">
+            <button
+              type="button"
+              className="selection-action"
+              onClick={openMoveSelected}
+            >
+              <Icon name="move" size={19} /> Pindah
+            </button>
+            <button
+              type="button"
+              className="selection-action"
+              onClick={() => {
+                selectedFiles.forEach((file) => handleDownload(file));
+                selectedEntries
+                  .filter((entry) => entry.kind === 'folder')
+                  .forEach((folder) => handleDownloadFolder(folder));
+              }}
+            >
+              <Icon name="download" size={19} /> Unduh
+            </button>
+            <button
+              type="button"
+              className="selection-action danger"
+              onClick={() => setModal('delete-selected')}
+            >
+              <Icon name="trash" size={19} /> Hapus
+            </button>
+          </div>
         </div>
       ) : tab === 'berkas' ? (
         <>
@@ -4476,7 +4664,7 @@ export default function App() {
         <button
           type="button"
           className={tab === 'berkas' ? 'bottom-nav-item active' : 'bottom-nav-item'}
-          onClick={() => setTab('berkas')}
+          onClick={goHome}
           aria-current={tab === 'berkas' ? 'page' : undefined}
         >
           <Icon name="folder" size={22} />
@@ -4804,18 +4992,22 @@ export default function App() {
               </button>
             </div>
             <p>
-              Sesudah sidik jari/PIN, passphrase dienkripsi lagi dengan kata
-              sandi cadangan pilihan Anda, lalu berkasnya diunduh. Berkas itu
-              tidak berisi passphrase polos. Simpan berkas dan kata sandi
-              cadangannya di tempat terpisah; lupa keduanya berarti cadangan
-              tidak bisa dipakai.
+              Kata sandi cadangan diatur di sini, sekarang: buat sendiri di
+              dua kolom bawah ini. Itu bukan PIN HP dan bukan passphrase.
+              PIN/sidik jari adalah kunci layar HP, diatur di Pengaturan
+              Android, dan hanya dipakai untuk verifikasi sebelum unduh.
             </p>
+            <ol className="backup-steps">
+              <li>Buat kata sandi cadangan baru (minimal 8 karakter, beda dari passphrase), lalu ulangi.</li>
+              <li>Ketuk Verifikasi &amp; unduh, lalu buktikan sidik jari/PIN kunci layar HP.</li>
+              <li>Berkas cadangan terunduh. Simpan berkas dan kata sandi cadangan di tempat terpisah; lupa kata sandi cadangan berarti berkas tidak bisa dipakai.</li>
+            </ol>
             {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
             {passwordField({
-              id: 'backup-password', label: 'Kata sandi cadangan', value: backupPassword,
+              id: 'backup-password', label: 'Buat kata sandi cadangan baru', value: backupPassword,
               onChange: setBackupPassword, show: showPassphrase,
               onToggle: () => setShowPassphrase((value) => !value),
-              autoComplete: 'new-password', placeholder: 'Minimal 8 karakter, beda dari passphrase',
+              autoComplete: 'new-password', placeholder: 'Buat sendiri di sini, minimal 8 karakter',
             })}
             {passwordField({
               id: 'backup-password-confirm', label: 'Ulangi kata sandi cadangan', value: backupPasswordConfirm,
@@ -4862,21 +5054,36 @@ export default function App() {
         </div>
       ) : null}
 
-      {modal === 'move' && entryAction ? (
+      {modal === 'move' && (entryAction || moveSelection) ? (
         <div className="modal-backdrop" role="presentation">
           <form className="modal" onSubmit={handleMove} aria-label="Pindah ke folder">
             <div className="modal-heading">
               <h2>Pindah ke…</h2>
-              <button type="button" className="icon-button" onClick={() => { setModal(null); setEntryAction(null); }} aria-label="Tutup">
+              <button type="button" className="icon-button" onClick={() => { setModal(null); setEntryAction(null); setMoveSelection(false); }} aria-label="Tutup">
                 <Icon name="x" size={18} />
               </button>
             </div>
-            <p>Pilih folder tujuan untuk “{entryAction.name}”.</p>
+            <p>
+              {moveSelection
+                ? `Pilih folder tujuan untuk ${selectedIds.length} item terpilih. Semua dipindah sekaligus; satu nama bentrok membatalkan semuanya.`
+                : `Pilih folder tujuan untuk “${entryAction.name}”.`}
+            </p>
             {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
             <div className="move-list" role="radiogroup" aria-label="Folder tujuan">
               {[{ id: 'root', name: 'Berkas (paling atas)' },
                 ...folders
-                  .filter((folder) => entryAction.kind !== 'folder' || !folderDescendantIds(entryAction.id).has(folder.id))
+                  .filter((folder) => {
+                    if (moveSelection) {
+                      // Folder tujuan tidak boleh folder terpilih
+                      // itu sendiri atau subfoldernya.
+                      return !selectedEntries.some(
+                        (entry) =>
+                          entry.kind === 'folder' &&
+                          folderDescendantIds(entry.id).has(folder.id),
+                      );
+                    }
+                    return entryAction.kind !== 'folder' || !folderDescendantIds(entryAction.id).has(folder.id);
+                  })
                   .sort((a, b) => a.name.localeCompare(b.name, 'id')),
               ].map((folder) => (
                 <button
@@ -4894,9 +5101,9 @@ export default function App() {
               ))}
             </div>
             <div className="modal-actions">
-              <button type="button" className="button button-secondary" onClick={() => { setModal(null); setEntryAction(null); }}>Batal</button>
+              <button type="button" className="button button-secondary" onClick={() => { setModal(null); setEntryAction(null); setMoveSelection(false); }}>Batal</button>
               <button type="submit" className="button button-primary" disabled={busy}>
-                {busy ? 'Memindah…' : 'Pindah'}
+                {busy ? 'Memindah…' : moveSelection ? `Pindah ${selectedIds.length} item` : 'Pindah'}
               </button>
             </div>
           </form>
@@ -5057,7 +5264,7 @@ export default function App() {
         <div className="modal-backdrop" role="presentation">
           <div className="modal" role="alertdialog" aria-label="Hapus berkas terpilih">
             <div className="modal-heading">
-              <h2>Hapus {selectedIds.length} berkas?</h2>
+              <h2>Hapus {selectedIds.length} item?</h2>
               <button
                 type="button"
                 className="icon-button"
@@ -5068,8 +5275,9 @@ export default function App() {
               </button>
             </div>
             <p>
-              Berkas terpilih akan dihapus{demo ? ' dari daftar demo' : ' dari penyimpanan'}.
-              Tindakan ini tidak bisa dibatalkan.
+              Item terpilih akan dihapus{demo ? ' dari daftar demo' : ' dari penyimpanan'}.
+              Folder terpilih ikut menghapus seluruh isinya. Tindakan ini
+              tidak bisa dibatalkan.
             </p>
             <div className="modal-actions">
               <button type="button" className="button button-secondary" onClick={() => setModal(null)}>

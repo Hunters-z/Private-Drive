@@ -144,6 +144,12 @@ class SecurePassphrasePlugin(private val activity: Activity) : Plugin(activity) 
         val promptBuilder = BiometricPrompt.Builder(activity)
           .setTitle(title)
           .setSubtitle(subtitle)
+        // Sidik jari terbaca langsung berhasil, tanpa ketukan
+        // konfirmasi tambahan yang terasa seperti bacaan lambat.
+        // Autentikasi CryptoObject tetap wajib sidik jari/PIN.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          promptBuilder.setConfirmationRequired(false)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
           promptBuilder.setAllowedAuthenticators(
             BiometricManager.Authenticators.BIOMETRIC_STRONG or

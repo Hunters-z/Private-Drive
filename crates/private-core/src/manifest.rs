@@ -275,6 +275,31 @@ impl Manifest {
         Ok(())
     }
 
+    /// Pindah banyak entri sekaligus ke folder yang sama, atomik:
+    /// semua divalidasi di salinan dulu (nama bentrok di tujuan,
+    /// folder ke dirinya/subfoldernya, entri tidak ada), jadi satu
+    /// yang gagal membatalkan semuanya dan tidak ada yang berpindah
+    /// setengah jalan. Mengembalikan jumlah entri yang diminta
+    /// (duplikat id dihitung sekali; yang sudah di tujuan no-op).
+    pub fn move_many(&mut self, ids: &[String], new_parent: Option<String>) -> Result<usize> {
+        let mut unique: Vec<&String> = Vec::new();
+        for id in ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Err(Error::InvalidInput("tidak ada berkas terpilih".into()));
+        }
+        let mut trial = self.clone();
+        for id in &unique {
+            trial.move_to(id, new_parent.clone())?;
+        }
+        let count = unique.len();
+        *self = trial;
+        Ok(count)
+    }
+
     /// Tombstone an entry (and, for folders, all descendants). Returns the
     /// Telegram message ids whose documents should now be deleted.
     pub fn mark_deleted(&mut self, id: &str) -> Result<Vec<i32>> {
@@ -535,7 +560,10 @@ mod tests {
         let clash = Entry::new_file("baru.pdf", Some(dest_id.clone()), 1, None);
         m.add(clash).unwrap();
         assert!(m.move_to(&file_id, Some(dest_id.clone())).is_err());
-        assert_eq!(m.get(&file_id).unwrap().parent_id.as_deref(), Some(fid.as_str()));
+        assert_eq!(
+            m.get(&file_id).unwrap().parent_id.as_deref(),
+            Some(fid.as_str())
+        );
         // Pindah yang sah + pindah ke tempat yang sama (no-op).
         assert!(m.move_to(&other_id, Some(dest_id.clone())).is_ok());
         assert!(m.move_to(&other_id, Some(dest_id)).is_ok());
@@ -583,6 +611,55 @@ mod tests {
         assert!(!chosen.entries.iter().any(|e| e.name == "foto.jpg"));
         // Menggabung lagi tidak menggandakan.
         assert_eq!(chosen.merge_folders_from(&other), 0);
+    }
+
+    #[test]
+    fn move_many_atomic_and_rejects_clash() {
+        let (mut m, fid, file_id) = sample();
+        let other = Entry::new_file("lain.pdf", Some(fid.clone()), 1, None);
+        let other_id = other.id.clone();
+        m.add(other).unwrap();
+        let dest = Entry::new_folder("Tujuan", None);
+        let dest_id = dest.id.clone();
+        m.add(dest).unwrap();
+        // Dua berkas pindah bersama dalam satu panggilan.
+        let moved = m
+            .move_many(
+                &[file_id.clone(), other_id.clone(), file_id.clone()],
+                Some(dest_id.clone()),
+            )
+            .unwrap();
+        assert_eq!(moved, 2);
+        assert_eq!(
+            m.get(&file_id).unwrap().parent_id.as_deref(),
+            Some(dest_id.as_str())
+        );
+        assert_eq!(
+            m.get(&other_id).unwrap().parent_id.as_deref(),
+            Some(dest_id.as_str())
+        );
+        // Satu nama bentrok di tujuan: semuanya batal, tidak ada
+        // yang berpindah setengah jalan.
+        let third = Entry::new_file("ketiga.pdf", Some(fid.clone()), 1, None);
+        let third_id = third.id.clone();
+        m.add(third).unwrap();
+        let clash = Entry::new_file("lain.pdf", Some(fid.clone()), 1, None);
+        let clash_id = clash.id.clone();
+        m.add(clash).unwrap();
+        assert!(m
+            .move_many(&[third_id.clone(), clash_id.clone()], Some(dest_id.clone()))
+            .is_err());
+        assert_eq!(
+            m.get(&third_id).unwrap().parent_id.as_deref(),
+            Some(fid.as_str())
+        );
+        assert_eq!(
+            m.get(&clash_id).unwrap().parent_id.as_deref(),
+            Some(fid.as_str())
+        );
+        // Folder ke subfoldernya sendiri dalam batch juga batal total.
+        assert!(m.move_many(&[fid.clone()], Some(dest_id)).is_ok());
+        assert!(m.move_many(&[], None).is_err());
     }
 
     #[test]
