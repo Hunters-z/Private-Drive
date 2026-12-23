@@ -741,6 +741,8 @@ export default function App() {
 
   // Splash ditahan minimal sampai nama selesai mengetik + jeda
   // sebentar, baru logo + nama boleh terbang ke header.
+  // Koreksi paduka (23 Des 2026): tempo logo/tulisan seperti semula,
+  // hanya fase ikon+nama naik terbang ke header yang diperlambat.
   useEffect(() => {
     if (curtainPhase !== 'splash') return undefined;
     const timer = setTimeout(() => setCurtainMinDone(true), 2100);
@@ -794,7 +796,7 @@ export default function App() {
             },
           ],
           {
-            duration: 680,
+            duration: 950,
             easing: 'cubic-bezier(.65,0,.25,1)',
             fill: 'forwards',
           },
@@ -815,7 +817,7 @@ export default function App() {
       { color: '#1b2138' },
       { color: sharedFlight.nameColor },
     );
-    const timer = setTimeout(() => setCurtainPhase('done'), 720);
+    const timer = setTimeout(() => setCurtainPhase('done'), 990);
     return () => {
       clearTimeout(timer);
       animations.forEach((animation) => animation.cancel());

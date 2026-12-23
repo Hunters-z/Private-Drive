@@ -1767,7 +1767,7 @@ html,body{background:var(--page);color:var(--text)}
 .curtain-content{position:relative;z-index:36;background:var(--page,var(--bg));
   pointer-events:none}
 .curtain-wait{opacity:0;visibility:hidden}
-.curtain-shared-content{animation:shared-content-in 680ms cubic-bezier(.65,0,.25,1) both}
+.curtain-shared-content{animation:shared-content-in 950ms cubic-bezier(.65,0,.25,1) both}
 .curtain-shared-content .brand-mark,
 .curtain-shared-content .brand-name{opacity:0}
 @keyframes shared-content-in{
@@ -1775,7 +1775,7 @@ html,body{background:var(--page);color:var(--text)}
   to{opacity:1;transform:translateY(0)}}
 /* Fase shared: latar putih memudar (anak-anaknya tidak ikut),
    logo/nama splash asli digantikan klon terbang di bawah. */
-.curtain-shared{animation:curtain-bg-out 680ms cubic-bezier(.65,0,.25,1) both}
+.curtain-shared{animation:curtain-bg-out 950ms cubic-bezier(.65,0,.25,1) both}
 @keyframes curtain-bg-out{
   from{background-color:#ffffff}
   to{background-color:transparent}}
@@ -1783,7 +1783,7 @@ html,body{background:var(--page);color:var(--text)}
 /* Nama splash langsung digantikan klon terbang di posisi persis
    sama, jadi disembunyikan seketika agar tidak terlihat dobel. */
 .curtain-shared .curtain-name{opacity:0}
-.curtain-shared .curtain-tag{animation:shared-splash-out 220ms ease both}
+.curtain-shared .curtain-tag{animation:shared-splash-out 320ms ease both}
 @keyframes shared-splash-out{to{opacity:0}}
 /* Klon terbang shared element: mulai persis di rect splash,
    dianimasikan JS (WAAPI/FLIP) ke rect brand header. */
