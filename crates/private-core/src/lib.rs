@@ -32,5 +32,5 @@ pub use error::{Error, Result};
 #[cfg(feature = "telegram")]
 pub use facade::{
     AccountInfo, AccountsState, AppStatus, FileEntry, LoginStep, PreviewFile, PrivateCore,
-    UserProfile,
+    ShareInfo, UserProfile,
 };

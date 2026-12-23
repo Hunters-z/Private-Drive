@@ -40,6 +40,10 @@ import incognitoIcon from './assets/incognito.png';
  *   download_folder   { folderId, destPath, destName } -> nama akhir (ZIP)
  *   change_passphrase { currentPassphrase, newPassphrase } -> peringatan|null
  *   delete_file       { fileId: string }
+ *   share_file        { fileId, durationSeconds } -> ShareInfo (B1: berkas asli
+ *                     di channel privat terpisah, invite kedaluwarsa 1 orang)
+ *   list_shares       {} -> ShareInfo[] (kedaluwarsa dicoba dibersihkan)
+ *   revoke_share      { shareId } (invite dicabut, pesan+channel dihapus)
  *   list_accounts     {} -> { accounts: AccountInfo[], activeId }
  *   add_account       { label: string | null } -> AccountsState (akun baru aktif)
  *   switch_account    { accountId: string } -> AccountsState
@@ -222,6 +226,27 @@ function extensionOf(name) {
   return parts.pop().slice(0, 4).toUpperCase();
 }
 
+// Pisah nama dasar dan ekstensi untuk ganti nama: ekstensi file
+// terkunci, hanya nama dasar yang bisa diedit. Nama tanpa ekstensi
+// (termasuk berkas tersembunyi seperti .gitignore) utuh sebagai dasar.
+function splitExtension(name) {
+  const value = String(name || '');
+  const dot = value.lastIndexOf('.');
+  if (dot <= 0 || dot === value.length - 1) return { base: value, ext: '' };
+  return { base: value.slice(0, dot), ext: value.slice(dot) };
+}
+
+function formatDateTime(value) {
+  if (value == null || value === '') return '—';
+  const date =
+    typeof value === 'number' ? new Date(value * 1000) : new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString('id-ID', {
+    day: 'numeric', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit',
+  });
+}
+
 function fileKind(name) {
   const parts = String(name || '').split('.');
   const ext = parts.length < 2 ? '' : parts.pop().toLowerCase();
@@ -305,6 +330,10 @@ const ICON_PATHS = {
   minus: 'M5 12h14',
   edit: 'M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5L17 3z',
   move: 'M12 3v18M3 12h18M12 3l-3 3m3-3 3 3M12 21l-3-3m3 3 3-3M3 12l3-3M3 12l3 3M21 12l-3-3m3 3-3 3',
+  info: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 8h.01',
+  share: 'M12 3v13m0-13L8 7m4-4 4 4M5 13v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7',
+  link: 'M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1.5 1.5M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7L12.5 18.5',
+  copy: 'M9 9h11v11H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
   camera: 'M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1zM12 16a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z',
 };
 
@@ -407,6 +436,8 @@ function normalizeFile(raw) {
     id: String(raw.id),
     name: raw.name ?? 'Tanpa nama',
     size: raw.size ?? 0,
+    mime: raw.mime ?? null,
+    createdAt: raw.createdAt ?? null,
     modifiedAt: raw.modifiedAt ?? null,
     folderId: raw.folderId ?? null,
     kind: 'file',
@@ -421,6 +452,8 @@ function normalizeFolder(raw) {
     id: String(raw.id),
     name: raw.name ?? 'Folder',
     parentId: raw.folderId ?? raw.parentId ?? null,
+    createdAt: raw.createdAt ?? null,
+    modifiedAt: raw.modifiedAt ?? null,
   };
 }
 
@@ -955,6 +988,13 @@ export default function App() {
   const [fileToDelete, setFileToDelete] = useState(null);
   const [entryAction, setEntryAction] = useState(null); // entri rename/pindah
   const [renameInput, setRenameInput] = useState('');
+  const [infoEntry, setInfoEntry] = useState(null); // entri menu Info
+  const [shareEntry, setShareEntry] = useState(null); // berkas yang dibagikan
+  const [shareDuration, setShareDuration] = useState(86400);
+  const [shareResult, setShareResult] = useState(null); // ShareInfo hasil buat
+  const [shares, setShares] = useState([]); // daftar bagikan aktif
+  const [sharesLoading, setSharesLoading] = useState(false);
+  const [shareToRevoke, setShareToRevoke] = useState(null);
   const [moveTargetId, setMoveTargetId] = useState('root');
   const [moveSelection, setMoveSelection] = useState(false); // pindah banyak terpilih
   const longPressRef = useRef(null); // { timer, id, x, y, firedAt }
@@ -1093,6 +1133,10 @@ export default function App() {
       setModal(null);
       setFileToDelete(null);
       setEntryAction(null);
+      setInfoEntry(null);
+      setShareEntry(null);
+      setShareResult(null);
+      setShareToRevoke(null);
       setAccountToRemove(null);
     } else if (state.fabOpen) {
       setFabOpen(false);
@@ -1242,6 +1286,7 @@ export default function App() {
     profileLoadedForRef.current = key;
     loadProfile();
     refreshRememberStatus();
+    loadShares();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screen, tab, activeAccountId]);
 
@@ -2830,15 +2875,174 @@ export default function App() {
     setMenuId(null);
     setError('');
     setEntryAction(entry);
-    setRenameInput(entry.name);
+    // File: hanya nama dasar yang diedit, ekstensi terkunci.
+    // Folder: nama utuh bebas diubah.
+    setRenameInput(entry.kind === 'folder' ? entry.name : splitExtension(entry.name).base);
     setModal('rename');
+  }
+
+  function openInfo(entry) {
+    setMenuId(null);
+    setError('');
+    setInfoEntry(entry);
+    setModal('info');
+  }
+
+  // Bagikan B1: berkas asli di channel privat Telegram terpisah,
+  // invite kedaluwarsa batas 1 orang. Peringatan plaintext wajib
+  // tampil sebelum membuat tautan (lihat modal bagikan).
+  function openShare(entry) {
+    setMenuId(null);
+    setError('');
+    setShareEntry(entry);
+    setShareResult(null);
+    setShareDuration(86400);
+    setModal('share');
+  }
+
+  async function loadShares() {
+    if (demo) return;
+    setSharesLoading(true);
+    try {
+      const list = await callBackend('list_shares');
+      setShares(Array.isArray(list) ? list : []);
+    } catch {
+      // Daftar gagal dimuat tidak boleh menghalangi Pengaturan;
+      // bagikan yang ada tetap bisa dicabut sesudah dimuat ulang.
+    } finally {
+      setSharesLoading(false);
+    }
+  }
+
+  async function handleCreateShare(event) {
+    event.preventDefault();
+    if (!shareEntry) return;
+    setBusy(true); setError('');
+    try {
+      let result;
+      if (demo) {
+        const now = Math.floor(Date.now() / 1000);
+        result = {
+          id: `demo-share-${now}`,
+          fileId: shareEntry.id,
+          fileName: shareEntry.name,
+          size: shareEntry.size,
+          inviteLink: 'https://t.me/+CONTOH-DEMO-BUKAN-TAUTAN-ASLI',
+          createdAt: now,
+          expiresAt: now + shareDuration,
+          expired: false,
+        };
+        setShares((current) => [result, ...current]);
+      } else {
+        result = await callBackend('share_file', {
+          fileId: shareEntry.id,
+          durationSeconds: shareDuration,
+        });
+        setShares((current) => [result, ...current.filter((item) => item.id !== result.id)]);
+      }
+      setShareResult(result);
+      showNotice(demo
+        ? 'Demo lokal: tautan contoh dibuat, tidak ada channel Telegram asli.'
+        : `Tautan bagikan "${shareEntry.name}" dibuat.`);
+    } catch (err) {
+      setError(`Gagal membuat tautan bagikan: ${err?.message || err}`);
+    } finally { setBusy(false); }
+  }
+
+  async function copyShareLink(link) {
+    try {
+      await navigator.clipboard.writeText(link);
+      showNotice('Tautan bagikan disalin.');
+      return true;
+    } catch {
+      // WebView lama tanpa Clipboard API: salin lewat textarea.
+      try {
+        const area = document.createElement('textarea');
+        area.value = link;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand('copy');
+        area.remove();
+        showNotice('Tautan bagikan disalin.');
+        return true;
+      } catch {
+        setError('Tautan tidak bisa disalin otomatis. Salin manual dari kolom tautan.');
+        return false;
+      }
+    }
+  }
+
+  async function shareShareLink(share) {
+    const text = `Berkas "${share.fileName}" dibagikan lewat Telegram. Tautan hanya untuk 1 orang dan kedaluwarsa ${formatDateTime(share.expiresAt)}: ${share.inviteLink}`;
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: share.fileName, text, url: share.inviteLink });
+        return;
+      } catch {
+        // Dibatalkan pengguna / tidak didukung: jatuh ke salin.
+      }
+    }
+    await copyShareLink(share.inviteLink);
+  }
+
+  async function openShareLink(link) {
+    if (demo) {
+      showNotice('Demo lokal: tautan contoh tidak dibuka.');
+      return;
+    }
+    try {
+      await invoke('plugin:opener|open_url', { url: link });
+    } catch (err) {
+      setError(`Gagal membuka Telegram: ${err?.message || err}`);
+    }
+  }
+
+  async function handleRevokeShare() {
+    if (!shareToRevoke) return;
+    const target = shareToRevoke;
+    setBusy(true); setError('');
+    try {
+      if (!demo) await callBackend('revoke_share', { shareId: target.id });
+      setShares((current) => current.filter((item) => item.id !== target.id));
+      if (shareResult?.id === target.id) setShareResult(null);
+      setShareToRevoke(null);
+      setModal(null);
+      showNotice(demo
+        ? 'Demo lokal: bagikan contoh dicabut.'
+        : `Bagikan "${target.fileName}" dicabut dan channelnya dihapus.`);
+    } catch (err) {
+      setError(`Gagal mencabut bagikan: ${err?.message || err}`);
+    } finally { setBusy(false); }
+  }
+
+  // Jalur lokasi folder, mis. "Berkas / Dokumen / Arsip 2026".
+  function folderPathById(id) {
+    const parts = [];
+    let current = id;
+    const seen = new Set();
+    while (current && !seen.has(current)) {
+      seen.add(current);
+      const folder = folders.find((item) => item.id === current);
+      if (!folder) break;
+      parts.unshift(folder.name);
+      current = folder.parentId ?? null;
+    }
+    return ['Berkas', ...parts].join(' / ');
   }
 
   async function handleRename(event) {
     event.preventDefault();
     if (!entryAction) return;
-    const name = renameInput.trim();
-    if (!name || name.includes('/') || name.includes('\\')) {
+    const ext = entryAction.kind === 'folder' ? '' : splitExtension(entryAction.name).ext;
+    let base = renameInput.trim();
+    // Bila pengguna mengetik ulang ekstensinya, jangan digandakan.
+    if (ext && base.toLowerCase().endsWith(ext.toLowerCase())) {
+      base = base.slice(0, -ext.length).trim();
+    }
+    const name = base + ext;
+    if (!base || name.includes('/') || name.includes('\\')) {
       setError('Nama tidak boleh kosong atau mengandung / atau \\.');
       return;
     }
@@ -3736,6 +3940,14 @@ export default function App() {
               ? 'Pilih folder'
               : 'Pilih berkas'}
         </button>
+        {entry.kind !== 'folder' ? (
+          <button type="button" onClick={() => openShare(entry)}>
+            <Icon name="share" size={17} /> Bagikan
+          </button>
+        ) : null}
+        <button type="button" onClick={() => openInfo(entry)}>
+          <Icon name="info" size={17} /> Info
+        </button>
         <button
           type="button"
           className="danger"
@@ -4477,6 +4689,61 @@ export default function App() {
                 <Icon name="chevronRight" size={18} />
               </button>
             </div>
+            <h2 className="settings-heading">Bagikan berkas</h2>
+            <p className="settings-note">
+              Berkas yang dibagikan diunggah sebagai berkas asli ke channel
+              privat Telegram terpisah dengan tautan kedaluwarsa batas
+              1 orang. Selama channel bagikan hidup berkas itu tidak
+              terenkripsi Private di server Telegram. Cabut akses untuk
+              menghapus channelnya; yang sudah diunduh penerima tidak
+              bisa ditarik kembali.
+              {demo ? ' Daftar di bawah contoh demo lokal.' : ''}
+            </p>
+            <div className="settings-list">
+              {sharesLoading ? (
+                <div className="settings-row">
+                  <span className="entry-icon doc"><Icon name="link" size={22} /></span>
+                  <span className="settings-text">
+                    <strong>Memuat bagikan…</strong>
+                    <small>Bagikan kedaluwarsa dibersihkan sekalian.</small>
+                  </span>
+                </div>
+              ) : shares.length === 0 ? (
+                <div className="settings-row">
+                  <span className="entry-icon doc"><Icon name="share" size={22} /></span>
+                  <span className="settings-text">
+                    <strong>Belum ada bagikan aktif</strong>
+                    <small>Bagikan dari menu titik tiga berkas.</small>
+                  </span>
+                </div>
+              ) : shares.map((share) => (
+                <div className="settings-row share-row" key={share.id}>
+                  <span className="entry-icon doc"><Icon name="link" size={22} /></span>
+                  <span className="settings-text">
+                    <strong title={share.fileName}>{share.fileName}</strong>
+                    <small>
+                      {formatBytes(share.size)} · {share.expired
+                        ? `tautan kedaluwarsa ${formatDateTime(share.expiresAt)}`
+                        : `berlaku sampai ${formatDateTime(share.expiresAt)}`}
+                    </small>
+                  </span>
+                  <span className="account-actions">
+                    <button type="button" className="account-button" onClick={() => copyShareLink(share.inviteLink)} disabled={busy}>
+                      Salin
+                    </button>
+                    <button
+                      type="button"
+                      className="account-button danger"
+                      onClick={() => { setError(''); setShareToRevoke(share); setModal('revoke-share'); }}
+                      disabled={busy}
+                      aria-label={`Cabut bagikan ${share.fileName}`}
+                    >
+                      Cabut
+                    </button>
+                  </span>
+                </div>
+              ))}
+            </div>
             <h2 className="settings-heading">Brankas</h2>
             <div className="settings-list">
               <div className="settings-row">
@@ -5041,12 +5308,33 @@ export default function App() {
             {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
             <div className="field">
               <label htmlFor="rename-input">Nama baru</label>
-              <input
-                id="rename-input"
-                autoFocus
-                value={renameInput}
-                onChange={(event) => setRenameInput(event.target.value)}
-              />
+              {entryAction.kind !== 'folder' && splitExtension(entryAction.name).ext ? (
+                <>
+                  <div className="rename-field">
+                    <input
+                      id="rename-input"
+                      autoFocus
+                      value={renameInput}
+                      onChange={(event) => setRenameInput(event.target.value)}
+                      aria-describedby="rename-ext-hint"
+                    />
+                    <span className="rename-ext" aria-label={`Ekstensi ${splitExtension(entryAction.name).ext} terkunci`}>
+                      <Icon name="lock" size={13} />
+                      {splitExtension(entryAction.name).ext}
+                    </span>
+                  </div>
+                  <p className="field-hint" id="rename-ext-hint">
+                    Ekstensi {splitExtension(entryAction.name).ext} terkunci dan tidak berubah.
+                  </p>
+                </>
+              ) : (
+                <input
+                  id="rename-input"
+                  autoFocus
+                  value={renameInput}
+                  onChange={(event) => setRenameInput(event.target.value)}
+                />
+              )}
             </div>
             <div className="modal-actions">
               <button type="button" className="button button-secondary" onClick={() => { setModal(null); setEntryAction(null); }}>Batal</button>
@@ -5055,6 +5343,186 @@ export default function App() {
               </button>
             </div>
           </form>
+        </div>
+      ) : null}
+
+      {modal === 'info' && infoEntry ? (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal" role="dialog" aria-modal="true" aria-label={`Info ${infoEntry.name}`}>
+            <div className="modal-heading">
+              <h2>Info</h2>
+              <button type="button" className="icon-button" onClick={() => { setModal(null); setInfoEntry(null); }} aria-label="Tutup">
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <div className="info-head">
+              {entryIcon(infoEntry, true)}
+              <strong title={infoEntry.name}>{infoEntry.name}</strong>
+            </div>
+            <dl className="info-list">
+              <div><dt>Nama</dt><dd>{infoEntry.name}</dd></div>
+              {infoEntry.kind === 'folder' ? (
+                <>
+                  <div><dt>Jenis</dt><dd>Folder</dd></div>
+                  <div>
+                    <dt>Isi</dt>
+                    <dd>
+                      {files.filter((file) => file.folderId === infoEntry.id).length} berkas
+                      {' · '}
+                      {folders.filter((folder) => folder.parentId === infoEntry.id).length} subfolder
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Ukuran isi</dt>
+                    <dd>{formatBytes(files.filter((file) => file.folderId === infoEntry.id).reduce((sum, file) => sum + (Number(file.size) || 0), 0))}</dd>
+                  </div>
+                  <div><dt>Lokasi</dt><dd>{folderPathById(infoEntry.parentId ?? null)}</dd></div>
+                </>
+              ) : (
+                <>
+                  <div><dt>Jenis</dt><dd>{fileKind(infoEntry.name).label}</dd></div>
+                  <div><dt>Ekstensi</dt><dd>{splitExtension(infoEntry.name).ext || '—'}</dd></div>
+                  {infoEntry.mime ? <div><dt>Tipe MIME</dt><dd>{infoEntry.mime}</dd></div> : null}
+                  <div>
+                    <dt>Ukuran</dt>
+                    <dd>{formatBytes(infoEntry.size)} ({(Number(infoEntry.size) || 0).toLocaleString('id-ID')} byte)</dd>
+                  </div>
+                  <div><dt>Lokasi</dt><dd>{folderPathById(infoEntry.folderId ?? null)}</dd></div>
+                  <div><dt>Enkripsi</dt><dd>{infoEntry.encrypted ? 'Terenkripsi' : 'Tidak terenkripsi'}</dd></div>
+                </>
+              )}
+              {infoEntry.createdAt ? (
+                <div><dt>Dibuat</dt><dd>{formatDateTime(infoEntry.createdAt)}</dd></div>
+              ) : null}
+              {infoEntry.modifiedAt ? (
+                <div><dt>Diubah</dt><dd>{formatDateTime(infoEntry.modifiedAt)}</dd></div>
+              ) : null}
+            </dl>
+            <div className="modal-actions">
+              <button type="button" className="button button-primary" onClick={() => { setModal(null); setInfoEntry(null); }}>
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {modal === 'share' && shareEntry ? (
+        <div className="modal-backdrop" role="presentation">
+          <form className="modal" onSubmit={handleCreateShare} aria-label={`Bagikan ${shareEntry.name}`}>
+            <div className="modal-heading">
+              <h2>Bagikan berkas</h2>
+              <button type="button" className="icon-button" onClick={() => { setModal(null); setShareEntry(null); setShareResult(null); }} aria-label="Tutup">
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <div className="info-head">
+              {entryIcon(shareEntry, true)}
+              <strong title={shareEntry.name}>{shareEntry.name}</strong>
+            </div>
+            <p>
+              Penerima membuka tautan di Telegram untuk melihat dan
+              mengunduh berkas ini. Tautan hanya bisa dipakai bergabung
+              oleh 1 orang, lalu kedaluwarsa sesuai pilihan di bawah.
+            </p>
+            <div className="alert alert-warning" role="alert">
+              Berkas asli (tidak terenkripsi Private) diunggah ke channel
+              privat Telegram terpisah. Selama channel itu hidup, berkas
+              tidak terenkripsi di server Telegram. Yang sudah diunduh
+              penerima tidak bisa ditarik kembali, dan yang sudah
+              bergabung baru kehilangan akses sesudah akses dicabut atau
+              bagikan kedaluwarsa dibersihkan saat aplikasi dibuka.
+              {demo ? ' Ini demo lokal: tidak ada channel atau tautan asli.' : ''}
+            </div>
+            {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+            {!shareResult ? (
+              <>
+                <div className="field">
+                  <label id="share-duration-label">Tautan berlaku</label>
+                  <div className="share-durations" role="radiogroup" aria-labelledby="share-duration-label">
+                    {[
+                      [3600, '1 jam'],
+                      [86400, '24 jam'],
+                      [604800, '7 hari'],
+                      [2592000, '30 hari'],
+                    ].map(([value, label]) => (
+                      <button
+                        type="button"
+                        key={value}
+                        role="radio"
+                        aria-checked={shareDuration === value}
+                        className={shareDuration === value ? 'theme-option active' : 'theme-option'}
+                        onClick={() => setShareDuration(value)}
+                        disabled={busy}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="modal-actions">
+                  <button type="button" className="button button-secondary" onClick={() => { setModal(null); setShareEntry(null); }}>Batal</button>
+                  <button type="submit" className="button button-primary" disabled={busy}>
+                    {busy ? 'Membuat tautan…' : 'Buat tautan'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="field">
+                  <label htmlFor="share-link">Tautan undangan Telegram</label>
+                  <input id="share-link" readOnly value={shareResult.inviteLink} onFocus={(event) => event.target.select()} />
+                  <p className="field-hint">
+                    Berlaku sampai {formatDateTime(shareResult.expiresAt)} · batas 1 orang.
+                    Kelola/cabut di Pengaturan → Bagikan berkas.
+                  </p>
+                </div>
+                <div className="share-actions">
+                  <button type="button" className="button button-primary" onClick={() => copyShareLink(shareResult.inviteLink)}>
+                    <Icon name="copy" size={17} /> Salin tautan
+                  </button>
+                  <button type="button" className="button button-secondary" onClick={() => shareShareLink(shareResult)}>
+                    <Icon name="share" size={17} /> Bagikan tautan
+                  </button>
+                  <button type="button" className="button button-secondary" onClick={() => openShareLink(shareResult.inviteLink)}>
+                    <Icon name="link" size={17} /> Buka di Telegram
+                  </button>
+                </div>
+                <div className="modal-actions">
+                  <button type="button" className="button button-primary" onClick={() => { setModal(null); setShareEntry(null); setShareResult(null); }}>
+                    Selesai
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        </div>
+      ) : null}
+
+      {modal === 'revoke-share' && shareToRevoke ? (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal" role="alertdialog" aria-label="Cabut bagikan">
+            <div className="modal-heading">
+              <h2>Cabut bagikan ini?</h2>
+              <button type="button" className="icon-button" onClick={() => { setModal(null); setShareToRevoke(null); }} aria-label="Tutup">
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <p>
+              Tautan “{shareToRevoke.fileName}” dicabut, pesan berkas dan
+              channel bagikannya dihapus dari Telegram. Penerima yang
+              sudah bergabung kehilangan akses, tetapi berkas yang sudah
+              diunduh tidak bisa ditarik kembali.
+              {demo ? ' Ini demo lokal, tidak ada channel asli.' : ''}
+            </p>
+            {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+            <div className="modal-actions">
+              <button type="button" className="button button-secondary" onClick={() => { setModal(null); setShareToRevoke(null); }}>Batal</button>
+              <button type="button" className="button button-danger" onClick={handleRevokeShare} disabled={busy}>
+                {busy ? 'Mencabut…' : 'Cabut & hapus channel'}
+              </button>
+            </div>
+          </div>
         </div>
       ) : null}
 

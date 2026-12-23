@@ -936,6 +936,9 @@ p {
   padding: 22px;
   width: 100%;
   max-width: 420px;
+  max-height: calc(100dvh - 40px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .modal-heading {
@@ -2051,3 +2054,25 @@ html,body{background:var(--page);color:var(--text)}
 /* Langkah kata sandi cadangan di modal: bernomor, jelas di mana diatur. */
 .backup-steps{margin:0 0 14px;padding-left:20px;display:flex;flex-direction:column;gap:6px;font-size:14px;line-height:1.45;color:var(--muted)}
 .backup-steps li::marker{color:var(--accent);font-weight:700}
+
+/* Ganti nama: ekstensi file terkunci di samping kolom nama dasar */
+.rename-field{display:flex;align-items:stretch;gap:8px}
+.rename-field input{flex:1;min-width:0}
+.rename-ext{display:inline-flex;align-items:center;gap:5px;padding:0 12px;border:1px solid var(--border-strong);border-radius:var(--radius);background:var(--bg);color:var(--muted);font-weight:600;white-space:nowrap}
+/* Modal Info berkas/folder */
+.info-head{display:flex;align-items:center;gap:12px;margin-bottom:14px;min-width:0}
+.info-head strong{overflow-wrap:anywhere}
+.info-list{margin:0 0 18px;display:grid;gap:0}
+.info-list>div{display:flex;justify-content:space-between;gap:16px;padding:9px 0;border-bottom:1px solid var(--border-strong)}
+.info-list>div:last-child{border-bottom:0}
+.info-list dt{color:var(--muted);font-size:13px;flex:none}
+.info-list dd{margin:0;text-align:right;font-weight:600;overflow-wrap:anywhere;min-width:0}
+
+/* Bagikan B1: peringatan plaintext, pilihan durasi, aksi tautan */
+.alert-warning{background:var(--danger-soft);border-color:var(--border-strong);color:var(--danger)}
+.share-durations{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.share-actions{display:grid;gap:10px;margin-top:4px}
+.share-actions .button{display:flex;align-items:center;justify-content:center;gap:8px;min-height:48px}
+.share-row .settings-text{min-width:0}
+.share-row .settings-text strong{overflow-wrap:anywhere}
+@media (max-width:380px){.share-durations{grid-template-columns:repeat(2,1fr)}}

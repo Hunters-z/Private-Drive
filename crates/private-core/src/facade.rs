@@ -66,6 +66,14 @@ const THUMB_DIR: &str = "thumbs";
 /// Awalnya mengikuti Telegram; diubah di Pengaturan hanya mengubah
 /// berkas ini di HP, tidak pernah mengubah akun Telegram.
 const LOCAL_PROFILE_FILE: &str = "private-profile.json";
+/// Catatan bagikan B1 per akun: channel bagikan terpisah, tautan
+/// undangan, dan kedaluwarsanya. Berisi PackedChat (access_hash)
+/// + tautan undangan, jadi ditulis mode 0600 di folder privat
+/// aplikasi dan tidak pernah dikirim utuh ke frontend.
+const SHARES_FILE: &str = "shares.json";
+/// Durasi bagikan yang ditawarkan UI (detik): 1 jam, 24 jam,
+/// 7 hari, 30 hari. Backend menolak durasi di luar ini.
+const SHARE_DURATIONS: [i64; 4] = [3600, 86_400, 604_800, 2_592_000];
 const LOCAL_PROFILE_PHOTO_PREFIX: &str = "private-profile-photo";
 /// Batas ukuran gambar untuk thumbnail di daftar berkas; gambar
 /// lebih besar tetap bisa dibuka preview/unduh seperti biasa.
@@ -238,6 +246,96 @@ impl LocalProfile {
             || self.bio.is_some()
             || self.photo_file.is_some()
     }
+}
+
+/// Satu bagikan berkas lewat Telegram (B1) untuk frontend.
+/// Tautan undangan memang untuk disalin/dibagikan pemilik;
+/// id channel/access_hash tidak ikut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareInfo {
+    pub id: String,
+    pub file_id: String,
+    pub file_name: String,
+    pub size: u64,
+    pub invite_link: String,
+    /// Detik Unix.
+    pub created_at: i64,
+    /// Detik Unix; sesudah ini tautan tidak bisa dipakai bergabung.
+    pub expires_at: i64,
+    /// Tautan sudah kedaluwarsa (channel mungkin masih ada sampai
+    /// dibersihkan/dicabut; yang sudah bergabung tetap anggota
+    /// sampai channel dihapus).
+    pub expired: bool,
+}
+
+/// Catatan bagikan di disk (per akun). `packed_hex` + `channel_id`
+/// + `message_id` hanya untuk cabut/hapus dari aplikasi ini.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareRecord {
+    id: String,
+    file_id: String,
+    file_name: String,
+    size: u64,
+    channel_id: i64,
+    packed_hex: String,
+    message_id: i32,
+    invite_link: String,
+    created_at: i64,
+    expires_at: i64,
+}
+
+impl ShareRecord {
+    fn info(&self, now: i64) -> ShareInfo {
+        ShareInfo {
+            id: self.id.clone(),
+            file_id: self.file_id.clone(),
+            file_name: self.file_name.clone(),
+            size: self.size,
+            invite_link: self.invite_link.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            expired: self.expires_at <= now,
+        }
+    }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Durasi bagikan wajib salah satu pilihan UI; kedaluwarsa invite
+/// dihitung dari sekarang. `None` = durasi tidak sah.
+fn share_expires_at(now: i64, duration_seconds: i64) -> Option<i64> {
+    if SHARE_DURATIONS.contains(&duration_seconds) {
+        Some(now + duration_seconds)
+    } else {
+        None
+    }
+}
+
+fn load_shares_from(path: &Path) -> Vec<ShareRecord> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_shares_to(dir: &Path, path: &Path, shares: &[ShareRecord]) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{SHARES_FILE}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(shares)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 impl From<ProfileInfo> for UserProfile {
@@ -746,6 +844,16 @@ impl PrivateCore {
     fn wipe_previews_and_thumbs(&self) {
         self.wipe_previews();
         let _ = std::fs::remove_dir_all(self.thumb_dir());
+    }
+
+    fn shares_path(&self) -> PathBuf {
+        self.active_dir().join(SHARES_FILE)
+    }
+    fn load_shares(&self) -> Vec<ShareRecord> {
+        load_shares_from(&self.shares_path())
+    }
+    fn save_shares(&self, shares: &[ShareRecord]) -> Result<()> {
+        save_shares_to(&self.active_dir(), &self.shares_path(), shares)
     }
 
     fn local_profile_path(&self) -> PathBuf {
@@ -1878,6 +1986,172 @@ impl PrivateCore {
         self.remember_open_vault();
         Ok(())
     }
+
+    /// Bagikan satu berkas lewat Telegram langsung (B1 pilihan
+    /// paduka): berkas ASLI diunggah ke channel privat TERPISAH
+    /// khusus berkas ini, invite link kedaluwarsa + batas 1 orang.
+    /// Channel brankas tidak pernah di-invite/diunggahi plaintext.
+    /// Konsekuensi yang wajib ditampilkan UI: berkas tidak
+    /// terenkripsi Private di server Telegram selama channel
+    /// bagikan hidup; yang sudah mengunduh tidak bisa ditarik.
+    pub async fn share_file(
+        &mut self,
+        file_id: String,
+        duration_seconds: i64,
+    ) -> Result<ShareInfo> {
+        let now = now_unix();
+        let expires_at = share_expires_at(now, duration_seconds).ok_or_else(|| {
+            Error::InvalidInput("durasi bagikan harus 1 jam, 24 jam, 7 hari, atau 30 hari".into())
+        })?;
+        let work_dir = self.work_dir();
+        let active_dir = self.active_dir();
+        let shares_path = self.shares_path();
+        let vault = self.vault_mut()?;
+        let entry = Self::entry_or_err(vault, &file_id)?;
+        if entry.is_folder {
+            return Err(Error::InvalidInput(
+                "folder tidak bisa dibagikan sebagai satu berkas; bagikan berkas di dalamnya satu per satu".into(),
+            ));
+        }
+        // Dekripsi ke salinan sementara bernama asli (nama dokumen
+        // Telegram = nama berkas sementara), dihapus sesudahnya
+        // berhasil maupun gagal.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = work_dir.join("share-tmp").join(format!("{stamp:x}"));
+        std::fs::create_dir_all(&tmp_dir)?;
+        let tmp_file = tmp_dir.join(safe_preview_name(&entry.name));
+        let result = async {
+            vault.download_file(&file_id, &tmp_file, &|_| {}).await?;
+            let tg = vault.telegram();
+            let share = tg.create_share_channel(&entry.name, &entry.id).await?;
+            // Sesudah channel ada, kegagalan apa pun wajib mencoba
+            // menghapusnya: channel yatim berisi berkas asli tanpa
+            // catatan = akses yang tidak bisa dicabut dari aplikasi.
+            let created = async {
+                let message_id = tg
+                    .upload_share_document(
+                        &share,
+                        &tmp_file,
+                        "Berkas dibagikan dari Private. Tautan channel ini berkedaluwarsa dan hanya untuk 1 orang.",
+                    )
+                    .await?;
+                let invite_link = tg
+                    .export_share_invite(&share, expires_at as i32)
+                    .await?;
+                Ok::<(i32, String), Error>((message_id, invite_link))
+            }
+            .await;
+            let (message_id, invite_link) = match created {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = tg
+                        .revoke_share_channel(share.id, &share.packed_hex, 0, "")
+                        .await;
+                    return Err(e);
+                }
+            };
+            let record = ShareRecord {
+                id: format!("share-{stamp:x}-{}", share.id),
+                file_id: entry.id.clone(),
+                file_name: entry.name.clone(),
+                size: entry.size,
+                channel_id: share.id,
+                packed_hex: share.packed_hex.clone(),
+                message_id,
+                invite_link,
+                created_at: now,
+                expires_at,
+            };
+            let mut shares = load_shares_from(&shares_path);
+            shares.push(record.clone());
+            if let Err(e) = save_shares_to(&active_dir, &shares_path, &shares) {
+                let _ = tg
+                    .revoke_share_channel(
+                        record.channel_id,
+                        &record.packed_hex,
+                        record.message_id,
+                        &record.invite_link,
+                    )
+                    .await;
+                return Err(e);
+            }
+            Ok(record.info(now_unix()))
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        result
+    }
+
+    /// Daftar bagikan akun aktif, terbaru dulu. Bagikan yang
+    /// tautannya sudah kedaluwarsa dicoba dibersihkan sekalian
+    /// (cabut invite + hapus pesan + hapus channel) karena tanpa
+    /// server tidak ada yang menghapus tepat waktu; yang gagal
+    /// dibersihkan tetap tampil berstatus kedaluwarsa agar bisa
+    /// dicabut manual. Kedaluwarsa tautan saja hanya menghentikan
+    /// orang bergabung — anggota yang sudah masuk baru kehilangan
+    /// akses sesudah channel terhapus.
+    pub async fn list_shares(&mut self) -> Result<Vec<ShareInfo>> {
+        let now = now_unix();
+        let mut shares = self.load_shares();
+        let expired: Vec<ShareRecord> = shares
+            .iter()
+            .filter(|s| s.expires_at <= now)
+            .cloned()
+            .collect();
+        if !expired.is_empty() {
+            if let Some(vault) = self.vault.as_ref() {
+                let tg = vault.telegram();
+                let mut cleaned: Vec<String> = Vec::new();
+                for record in &expired {
+                    if tg
+                        .revoke_share_channel(
+                            record.channel_id,
+                            &record.packed_hex,
+                            record.message_id,
+                            &record.invite_link,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        cleaned.push(record.id.clone());
+                    }
+                }
+                if !cleaned.is_empty() {
+                    shares.retain(|s| !cleaned.contains(&s.id));
+                    let _ = self.save_shares(&shares);
+                }
+            }
+        }
+        shares.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(shares.iter().map(|s| s.info(now)).collect())
+    }
+
+    /// Cabut satu bagikan sekarang: invite dicabut, pesan berkas
+    /// dihapus, channel bagikan dihapus, catatan dibuang. Yang
+    /// sudah diunduh penerima tidak bisa ditarik kembali.
+    pub async fn revoke_share(&mut self, share_id: String) -> Result<()> {
+        let mut shares = self.load_shares();
+        let record = shares
+            .iter()
+            .find(|s| s.id == share_id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("bagikan {share_id}")))?;
+        let vault = self.vault_mut()?;
+        vault
+            .telegram()
+            .revoke_share_channel(
+                record.channel_id,
+                &record.packed_hex,
+                record.message_id,
+                &record.invite_link,
+            )
+            .await?;
+        shares.retain(|s| s.id != share_id);
+        self.save_shares(&shares)
+    }
 }
 
 /// Nama berkas preview yang aman dipakai sebagai path lokal.
@@ -2363,5 +2637,32 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("content://"), "{err}");
+    }
+
+    #[test]
+    fn share_duration_and_info_never_leak_channel_secrets() {
+        assert_eq!(share_expires_at(1000, 3600), Some(4600));
+        assert_eq!(share_expires_at(1000, 86_400), Some(87_400));
+        assert_eq!(share_expires_at(1000, 123), None);
+        assert_eq!(share_expires_at(1000, 0), None);
+        let record = ShareRecord {
+            id: "share-1".into(),
+            file_id: "file-1".into(),
+            file_name: "kontrak.pdf".into(),
+            size: 10,
+            channel_id: 424242,
+            packed_hex: "rahasia-packed".into(),
+            message_id: 7,
+            invite_link: "https://t.me/+abc".into(),
+            created_at: 1000,
+            expires_at: 4600,
+        };
+        assert!(!record.info(2000).expired);
+        assert!(record.info(4600).expired);
+        let json = serde_json::to_string(&record.info(2000)).unwrap();
+        assert!(json.contains("inviteLink"));
+        assert!(!json.contains("packed"));
+        assert!(!json.contains("424242"));
+        assert!(!json.contains("messageId"));
     }
 }

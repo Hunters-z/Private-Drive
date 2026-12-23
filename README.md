@@ -79,7 +79,29 @@ Header hanya berisi salt dan verifier, bukan kunci.
    folder selalu biru aksen di semua mode.
 
 Menu titik tiga tiap berkas dan folder berisi: lihat,
-ganti nama, pindah ke folder lain, pilih, dan hapus. Titik
+ganti nama, pindah ke folder lain, pilih, bagikan (berkas saja),
+info, dan hapus.
+Ganti nama berkas hanya mengubah nama dasarnya; ekstensinya
+terkunci dan tidak berubah (folder bebas). Info menampilkan
+nama, jenis, ekstensi, ukuran, lokasi folder, tanggal, dan
+status enkripsi berkas; untuk folder: isi, ukuran isi, dan
+lokasinya.
+
+Bagikan berkas lewat Telegram langsung: berkas asli diunggah ke
+channel privat terpisah khusus berkas itu (bukan channel brankas,
+yang tidak pernah diundang), lalu dibuat tautan undangan
+berkedaluwarsa (1 jam, 24 jam, 7 hari, atau 30 hari) dengan batas
+1 orang. Penerima membuka tautan di Telegram untuk melihat dan
+mengunduh berkas; tautan bisa disalin, dibagikan, atau dibuka di
+Telegram dari aplikasi. Selama channel bagikan hidup, berkas itu
+tidak terenkripsi Private di server Telegram. Daftar bagikan
+aktif ada di Pengaturan, bagian Bagikan berkas: cabut akses
+mencabut tautan, menghapus pesan berkas, dan menghapus channel
+bagikannya. Kedaluwarsa tautan hanya menghentikan orang bergabung;
+yang sudah bergabung baru kehilangan akses sesudah channel
+dihapus, dan bagikan kedaluwarsa dibersihkan saat daftar bagikan
+dibuka. Berkas yang sudah diunduh penerima tidak bisa ditarik
+kembali. Titik
 tiganya selalu menurun, di tampilan kisi maupun daftar. Di
 kisi titik tiga sejajar nama berkas di bawah thumbnail, jadi
 thumbnail tidak tertimpa. Berkas diunduh sebagai

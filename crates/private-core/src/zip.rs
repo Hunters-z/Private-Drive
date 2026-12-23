@@ -49,10 +49,7 @@ struct Central {
 /// Tulis ZIP stored ke `out`. Tiap entri `(nama_di_zip, sumber)`:
 /// `sumber = None` berarti entri folder (nama wajib berakhir `/`).
 /// Isi berkas disalin per potongan, tidak dimuat utuh ke RAM.
-pub fn write_stored_zip<W: Write>(
-    out: &mut W,
-    entries: &[(String, Option<&Path>)],
-) -> Result<u64> {
+pub fn write_stored_zip<W: Write>(out: &mut W, entries: &[(String, Option<&Path>)]) -> Result<u64> {
     let mut written: u64 = 0;
     let mut centrals: Vec<Central> = Vec::new();
     let mut buf = vec![0u8; 256 * 1024];

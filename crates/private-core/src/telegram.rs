@@ -124,8 +124,7 @@ pub fn flood_wait_error(seconds: u64) -> Error {
 }
 
 fn is_flood_wait(raw: &str) -> bool {
-    raw.to_ascii_uppercase().contains("FLOOD_WAIT")
-        || raw.to_ascii_uppercase().contains("FLOOD")
+    raw.to_ascii_uppercase().contains("FLOOD_WAIT") || raw.to_ascii_uppercase().contains("FLOOD")
 }
 
 /// Translate a raw grammers/RPC error into a message a person can act on.
@@ -201,6 +200,82 @@ pub enum SignInOutcome {
 pub struct ChannelInfo {
     pub id: i64,
     pub title: String,
+}
+
+/// Channel bagikan B1: channel broadcast privat TERPISAH khusus satu
+/// berkas asli. `packed_hex` adalah PackedChat ter-serialisasi
+/// (id + access_hash) agar channel yang sama bisa dicabut/dihapus
+/// sesudah aplikasi dimulai ulang; disimpan hanya di folder data
+/// privat aplikasi, tidak pernah dikirim ke frontend/penerima.
+#[derive(Debug, Clone)]
+pub struct ShareChannel {
+    pub id: i64,
+    pub title: String,
+    pub packed_hex: String,
+}
+
+/// Judul channel bagikan tidak boleh pernah sama dengan judul
+/// channel brankas ("Private"): penemuan brankas memilih channel
+/// privat berjudul persis itu, jadi channel bagikan berjudul sama
+/// bisa terpilih sebagai brankas dan invite-nya membocorkan isi.
+/// Sufiks unik juga membuat fallback penemuan sesudah pembuatan
+/// tidak salah memilih channel lama.
+fn share_channel_title(file_name: &str, suffix: &str) -> String {
+    let clean: String = file_name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let clean = clean.trim();
+    let base = if clean.is_empty() { "berkas" } else { clean };
+    // Batas judul channel Telegram 128 karakter.
+    let budget = 128usize.saturating_sub("Bagikan:  · ".chars().count() + suffix.chars().count());
+    let short: String = base.chars().take(budget.max(1)).collect();
+    format!("Bagikan: {short} · {suffix}")
+}
+
+/// Invite yang sah untuk bagikan: tautan t.me, belum dicabut,
+/// kedaluwarsa dan batas pakai persis yang diminta. Bila Telegram
+/// mengembalikan invite permanen/tanpa batas, bagikan DITOLAK —
+/// akses tanpa batas bukan yang dijanjikan ke pengguna.
+fn validate_share_invite(
+    link: &str,
+    revoked: bool,
+    permanent: bool,
+    expire_date: Option<i32>,
+    usage_limit: Option<i32>,
+    wanted_expire: i32,
+) -> Result<String> {
+    let ok = !revoked
+        && !permanent
+        && expire_date == Some(wanted_expire)
+        && usage_limit == Some(1)
+        && (link.starts_with("https://t.me/+") || link.starts_with("https://t.me/joinchat/"));
+    if ok {
+        Ok(link.to_string())
+    } else {
+        Err(Error::Telegram(
+            "Telegram tidak memberi tautan undangan berkedaluwarsa batas 1 orang, jadi bagikan dibatalkan.".into(),
+        ))
+    }
+}
+
+/// Penjaga cabut/hapus: hanya channel bagikan yang tercatat yang
+/// boleh disentuh, dan tidak pernah channel brankas yang sedang
+/// terbuka. PackedChat yang id-nya tidak cocok dengan catatan
+/// juga ditolak (catatan rusak/diutak-atik tidak boleh menghapus
+/// channel lain).
+fn ensure_share_channel_target(
+    recorded_channel_id: i64,
+    packed_channel_id: i64,
+    vault_channel_id: Option<i64>,
+) -> Result<()> {
+    if recorded_channel_id == packed_channel_id && Some(recorded_channel_id) != vault_channel_id {
+        Ok(())
+    } else {
+        Err(Error::Telegram(
+            "Catatan bagikan tidak cocok atau menunjuk channel brankas, jadi tidak ada yang dihapus.".into(),
+        ))
+    }
 }
 
 /// Profil akun Telegram sendiri (untuk kustomisasi akun di UI).
@@ -478,7 +553,12 @@ fn download_strategies() -> [DownloadStrategy; 4] {
     ]
 }
 
-fn empty_chunk_error(strategy: &DownloadStrategy, dc: Option<i32>, offset: i64, expected: i64) -> Error {
+fn empty_chunk_error(
+    strategy: &DownloadStrategy,
+    dc: Option<i32>,
+    offset: i64,
+    expected: i64,
+) -> Error {
     Error::Telegram(format!(
         "unduhan dokumen tidak lengkap (0 byte pada offset {offset} dari {expected} byte, \
          strategi {}, dc {}); periksa internet lalu coba lagi",
@@ -1356,6 +1436,21 @@ impl TelegramDrive {
         caption: &str,
         on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     ) -> Result<i32> {
+        let packed = self.channel()?.pack();
+        self.upload_document_to(packed, path, caption, on_progress)
+            .await
+    }
+
+    /// Unggah dokumen ke channel EKSPLISIT (bukan channel brankas
+    /// terpilih). Dipakai bagikan B1 agar berkas asli hanya masuk
+    /// channel bagikan terpisah; channel brankas tidak disentuh.
+    async fn upload_document_to(
+        &self,
+        packed: grammers_client::session::PackedChat,
+        path: &Path,
+        caption: &str,
+        on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> Result<i32> {
         let size = std::fs::metadata(path)?.len();
         let name = path
             .file_name()
@@ -1369,13 +1464,196 @@ impl TelegramDrive {
             .await?;
         let message = self
             .client
-            .send_message(
-                self.channel()?,
-                InputMessage::text(caption).document(uploaded),
-            )
+            .send_message(packed, InputMessage::text(caption).document(uploaded))
             .await
             .map_err(tg)?;
         Ok(message.id())
+    }
+
+    /// Buat channel broadcast privat terpisah khusus satu berkas
+    /// bagikan. Judulnya tidak pernah "Private" (lihat
+    /// `share_channel_title`) dan channel terpilih (brankas) tidak
+    /// berubah. Sufiks unik dari waktu + id berkas agar fallback
+    /// penemuan dialog tidak salah channel.
+    pub async fn create_share_channel(
+        &self,
+        file_name: &str,
+        unique_hint: &str,
+    ) -> Result<ShareChannel> {
+        self.flood_gate()?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let suffix = format!(
+            "{:08x}",
+            (nanos as u64) ^ (unique_hint.len() as u64).wrapping_mul(0x9e37_79b9)
+        );
+        let title = share_channel_title(file_name, &suffix);
+        let updates = self
+            .client
+            .invoke(&tl::functions::channels::CreateChannel {
+                broadcast: true,
+                megagroup: false,
+                for_import: false,
+                forum: false,
+                title: title.clone(),
+                about: "Bagikan berkas dari Private. Berkas di channel ini adalah berkas asli (tidak terenkripsi Private). Channel dihapus saat akses dicabut/kedaluwarsa dibersihkan.".to_string(),
+                geo_point: None,
+                address: None,
+                ttl_period: None,
+            })
+            .await
+            .map_err(|e| self.note_flood_wait(tg(e)))?;
+        let chats = match updates {
+            tl::enums::Updates::Updates(u) => u.chats,
+            tl::enums::Updates::Combined(u) => u.chats,
+            _ => Vec::new(),
+        };
+        for raw in chats {
+            let chat = Chat::from_raw(raw);
+            if let Chat::Channel(channel) = &chat {
+                if channel.title() == title && channel.username().is_none() {
+                    return Ok(ShareChannel {
+                        id: channel.id(),
+                        title,
+                        packed_hex: channel.pack().to_hex(),
+                    });
+                }
+            }
+        }
+        // Fallback: channel hanya muncul lewat dialog. Judul unik
+        // persis, jadi tidak bisa tertukar channel lama/brankas.
+        let mut dialogs = self.client.iter_dialogs();
+        while let Some(dialog) = dialogs.next().await.map_err(tg)? {
+            if let Chat::Channel(channel) = dialog.chat() {
+                if channel.title() == title && channel.username().is_none() {
+                    return Ok(ShareChannel {
+                        id: channel.id(),
+                        title,
+                        packed_hex: channel.pack().to_hex(),
+                    });
+                }
+            }
+        }
+        Err(Error::Telegram(
+            "Channel bagikan dibuat tapi belum ditemukan. Periksa daftar channel Telegram Anda dan hapus channel \"Bagikan: …\" itu manual, lalu coba lagi.".into(),
+        ))
+    }
+
+    fn packed_from_hex(packed_hex: &str) -> Result<grammers_client::session::PackedChat> {
+        grammers_client::session::PackedChat::from_hex(packed_hex).map_err(|_| {
+            Error::Telegram(
+                "Catatan bagikan rusak, jadi channel bagikan tidak bisa dijangkau dari aplikasi."
+                    .into(),
+            )
+        })
+    }
+
+    /// Unggah berkas ASLI (plaintext) ke channel bagikan terpisah.
+    /// Nama dokumen = nama berkas sementara pemanggil, yang wajib
+    /// nama asli berkas agar penerima melihat nama yang benar.
+    pub async fn upload_share_document(
+        &self,
+        share: &ShareChannel,
+        path: &Path,
+        caption: &str,
+    ) -> Result<i32> {
+        if Some(share.id) == self.channel_id() {
+            return Err(Error::Telegram(
+                "Channel bagikan sama dengan channel brankas, unggahan dibatalkan.".into(),
+            ));
+        }
+        let packed = Self::packed_from_hex(&share.packed_hex)?;
+        ensure_share_channel_target(share.id, packed.id, self.channel_id())?;
+        self.upload_document_to(packed, path, caption, Arc::new(|_, _| {}))
+            .await
+            .map_err(|e| self.note_flood_wait(e))
+    }
+
+    /// Buat invite link tambahan channel bagikan: kedaluwarsa
+    /// `expire_date` (detik Unix) + batas 1 orang. Invite channel
+    /// brankas tidak pernah dibuat di sini (penjaga id di atas).
+    pub async fn export_share_invite(
+        &self,
+        share: &ShareChannel,
+        expire_date: i32,
+    ) -> Result<String> {
+        let packed = Self::packed_from_hex(&share.packed_hex)?;
+        ensure_share_channel_target(share.id, packed.id, self.channel_id())?;
+        let response = self
+            .client
+            .invoke(&tl::functions::messages::ExportChatInvite {
+                legacy_revoke_permanent: false,
+                request_needed: false,
+                peer: packed.to_input_peer(),
+                expire_date: Some(expire_date),
+                usage_limit: Some(1),
+                title: Some("Bagikan Private".to_string()),
+                subscription_pricing: None,
+            })
+            .await
+            .map_err(|e| self.note_flood_wait(tg(e)))?;
+        match response {
+            tl::enums::ExportedChatInvite::ChatInviteExported(invite) => validate_share_invite(
+                &invite.link,
+                invite.revoked,
+                invite.permanent,
+                invite.expire_date,
+                invite.usage_limit,
+                expire_date,
+            ),
+            tl::enums::ExportedChatInvite::ChatInvitePublicJoinRequests => Err(Error::Telegram(
+                "Telegram tidak memberi tautan undangan berkedaluwarsa batas 1 orang, jadi bagikan dibatalkan.".into(),
+            )),
+        }
+    }
+
+    /// Cabut akses bagikan: cabut invite, hapus pesan berkas, lalu
+    /// hapus channel bagikan. Urutan ini memastikan tautan mati
+    /// duluan walau penghapusan channel gagal dan harus dicoba
+    /// lagi. Channel brankas tidak pernah disentuh (penjaga).
+    pub async fn revoke_share_channel(
+        &self,
+        recorded_channel_id: i64,
+        packed_hex: &str,
+        message_id: i32,
+        invite_link: &str,
+    ) -> Result<()> {
+        let packed = Self::packed_from_hex(packed_hex)?;
+        ensure_share_channel_target(recorded_channel_id, packed.id, self.channel_id())?;
+        // 1) Cabut invite (best-effort: mungkin sudah kedaluwarsa/
+        //    terpakai; penghapusan channel di bawah yang menentukan).
+        let _ = self
+            .client
+            .invoke(&tl::functions::messages::EditExportedChatInvite {
+                revoked: true,
+                peer: packed.to_input_peer(),
+                link: invite_link.to_string(),
+                expire_date: None,
+                usage_limit: None,
+                request_needed: None,
+                title: None,
+            })
+            .await;
+        // 2) Hapus pesan berkas (best-effort, channel menyusul).
+        if message_id > 0 {
+            let _ = self.client.delete_messages(packed, &[message_id]).await;
+        }
+        // 3) Hapus channel bagikan. Ini yang wajib berhasil agar
+        //    anggota yang sudah bergabung kehilangan akses.
+        let input_channel = packed.try_to_input_channel().ok_or_else(|| {
+            Error::Telegram(
+                "Catatan bagikan rusak, channel bagikan tidak bisa dihapus dari aplikasi.".into(),
+            )
+        })?;
+        self.client
+            .invoke(&tl::functions::channels::DeleteChannel {
+                channel: input_channel,
+            })
+            .await
+            .map_err(|e| self.note_flood_wait(tg(e)))?;
+        Ok(())
     }
 
     /// Download the document attached to `message_id` into `dest`.
@@ -1732,11 +2010,11 @@ impl AsyncRead for ProgressReader {
 mod tests {
     use super::{
         dedupe_by_channel_id, download_error_is_retryable, download_strategies,
-        download_strategy_should_fallback, download_timeout,
-        empty_chunk_error, flood_wait_error, friendly_telegram_error, is_network_error,
-        is_vault_channel_candidate, parse_flood_wait_seconds,
-        pick_new_channel_id, profile_from_parts, validate_profile_update, verify_download_size,
-        ProgressReader, RawProfileUser,
+        download_strategy_should_fallback, download_timeout, empty_chunk_error,
+        ensure_share_channel_target, flood_wait_error, friendly_telegram_error, is_network_error,
+        is_vault_channel_candidate, parse_flood_wait_seconds, pick_new_channel_id,
+        profile_from_parts, share_channel_title, validate_profile_update, validate_share_invite,
+        verify_download_size, ProgressReader, RawProfileUser,
     };
     use std::sync::{Arc, Mutex};
     use tokio::io::AsyncReadExt;
@@ -1988,5 +2266,78 @@ mod tests {
         assert!(friendly_telegram_error("rpc error 400: FIRSTNAME_INVALID").contains("Nama depan"));
         assert!(friendly_telegram_error("rpc error 400: ABOUT_TOO_LONG").contains("Bio"));
         assert!(friendly_telegram_error("rpc error 400: PHOTO_INVALID").contains("Foto profil"));
+    }
+
+    #[test]
+    fn share_channel_title_never_vault_title_and_capped() {
+        assert_eq!(
+            share_channel_title("kontrak.pdf", "abcd1234"),
+            "Bagikan: kontrak.pdf · abcd1234"
+        );
+        // Berkas bernama persis judul brankas pun tidak menghasilkan
+        // channel berjudul "Private".
+        assert_ne!(share_channel_title("Private", "abcd1234"), "Private");
+        let long = share_channel_title(&"a".repeat(300), "abcd1234");
+        assert!(long.chars().count() <= 128);
+        assert!(long.ends_with("abcd1234"));
+    }
+
+    #[test]
+    fn share_invite_must_expire_and_limit_one() {
+        assert!(validate_share_invite(
+            "https://t.me/+abc",
+            false,
+            false,
+            Some(1000),
+            Some(1),
+            1000
+        )
+        .is_ok());
+        // Permanen / tanpa kedaluwarsa / batas longgar / dicabut /
+        // tautan bukan t.me: semua ditolak.
+        assert!(validate_share_invite("https://t.me/+abc", false, true, None, None, 1000).is_err());
+        assert!(
+            validate_share_invite("https://t.me/+abc", false, false, None, Some(1), 1000).is_err()
+        );
+        assert!(validate_share_invite(
+            "https://t.me/+abc",
+            false,
+            false,
+            Some(1000),
+            Some(5),
+            1000
+        )
+        .is_err());
+        assert!(
+            validate_share_invite("https://t.me/+abc", true, false, Some(1000), Some(1), 1000)
+                .is_err()
+        );
+        assert!(validate_share_invite(
+            "https://example.com/+abc",
+            false,
+            false,
+            Some(1000),
+            Some(1),
+            1000
+        )
+        .is_err());
+        assert!(validate_share_invite(
+            "https://t.me/+abc",
+            false,
+            false,
+            Some(2000),
+            Some(1),
+            1000
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn share_revoke_never_targets_vault_channel() {
+        assert!(ensure_share_channel_target(55, 55, Some(99)).is_ok());
+        // Catatan menunjuk channel brankas: tolak.
+        assert!(ensure_share_channel_target(99, 99, Some(99)).is_err());
+        // PackedChat tidak cocok catatan: tolak.
+        assert!(ensure_share_channel_target(55, 56, Some(99)).is_err());
     }
 }

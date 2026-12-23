@@ -39,7 +39,8 @@
 //! ```
 
 use private_core::{
-    AccountsState, AppStatus, FileEntry, LoginStep, PreviewFile, PrivateCore, UserProfile,
+    AccountsState, AppStatus, FileEntry, LoginStep, PreviewFile, PrivateCore, ShareInfo,
+    UserProfile,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -895,6 +896,44 @@ async fn delete_file(state: State<'_, AppState>, file_id: String) -> Result<(), 
         .map_err(err)
 }
 
+/// Bagikan satu berkas lewat Telegram langsung (B1): berkas asli
+/// di channel privat terpisah, invite kedaluwarsa batas 1 orang.
+/// Kontrak: `share_file {fileId, durationSeconds}` -> `ShareInfo`.
+#[tauri::command]
+async fn share_file(
+    state: State<'_, AppState>,
+    file_id: String,
+    duration_seconds: i64,
+) -> Result<ShareInfo, String> {
+    state
+        .core
+        .lock()
+        .await
+        .share_file(file_id, duration_seconds)
+        .await
+        .map_err(err)
+}
+
+/// Daftar bagikan akun aktif (yang kedaluwarsa dicoba dibersihkan).
+/// Kontrak: `list_shares {}` -> `ShareInfo[]`.
+#[tauri::command]
+async fn list_shares(state: State<'_, AppState>) -> Result<Vec<ShareInfo>, String> {
+    state.core.lock().await.list_shares().await.map_err(err)
+}
+
+/// Cabut bagikan: invite dicabut, pesan + channel bagikan dihapus.
+/// Kontrak: `revoke_share {shareId}`.
+#[tauri::command]
+async fn revoke_share(state: State<'_, AppState>, share_id: String) -> Result<(), String> {
+    state
+        .core
+        .lock()
+        .await
+        .revoke_share(share_id)
+        .await
+        .map_err(err)
+}
+
 // ---------------------------------------------------------------------------
 // Enkripsi
 // ---------------------------------------------------------------------------
@@ -1136,6 +1175,9 @@ pub fn run() {
             download_folder,
             change_passphrase,
             delete_file,
+            share_file,
+            list_shares,
+            revoke_share,
             set_passphrase,
             passphrase_remember_status,
             passphrase_remember_store,
