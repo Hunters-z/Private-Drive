@@ -264,6 +264,19 @@ fn validate_share_invite(
 /// terbuka. PackedChat yang id-nya tidak cocok dengan catatan
 /// juga ditolak (catatan rusak/diutak-atik tidak boleh menghapus
 /// channel lain).
+/// Timer hapus-otomatis pesan Telegram (ttl_period channel):
+/// server Telegram menghapus pesan berkas sendiri sesudah periode
+/// ini, walau aplikasi pemilik tertutup. Telegram hanya menerima
+/// kelipatan hari untuk auto-delete channel (minimum 1 hari),
+/// jadi durasi 1 jam dibulatkan ke 1 hari sebagai pengaman
+/// terakhir; tautan tetap kedaluwarsa 1 jam dan channel tetap
+/// dibersihkan aplikasi. Channel kosongnya sendiri tidak bisa
+/// dihapus Telegram otomatis — itu butuh pemilik/server.
+pub fn share_message_ttl_period(duration_seconds: i64) -> i32 {
+    let days = ((duration_seconds.max(1) + 86_399) / 86_400).max(1);
+    (days * 86_400) as i32
+}
+
 fn ensure_share_channel_target(
     recorded_channel_id: i64,
     packed_channel_id: i64,
@@ -1479,6 +1492,7 @@ impl TelegramDrive {
         &self,
         file_name: &str,
         unique_hint: &str,
+        duration_seconds: i64,
     ) -> Result<ShareChannel> {
         self.flood_gate()?;
         let nanos = std::time::SystemTime::now()
@@ -1498,10 +1512,10 @@ impl TelegramDrive {
                 for_import: false,
                 forum: false,
                 title: title.clone(),
-                about: "Bagikan berkas dari Private. Berkas di channel ini adalah berkas asli (tidak terenkripsi Private). Channel dihapus saat akses dicabut/kedaluwarsa dibersihkan.".to_string(),
+                about: "Bagikan berkas dari Private. Berkas di channel ini adalah berkas asli (tidak terenkripsi Private). Pesan berkas terhapus otomatis oleh Telegram; channel dihapus saat akses dicabut/kedaluwarsa dibersihkan.".to_string(),
                 geo_point: None,
                 address: None,
-                ttl_period: None,
+                ttl_period: Some(share_message_ttl_period(duration_seconds)),
             })
             .await
             .map_err(|e| self.note_flood_wait(tg(e)))?;
@@ -2013,7 +2027,7 @@ mod tests {
         download_strategy_should_fallback, download_timeout, empty_chunk_error,
         ensure_share_channel_target, flood_wait_error, friendly_telegram_error, is_network_error,
         is_vault_channel_candidate, parse_flood_wait_seconds, pick_new_channel_id,
-        profile_from_parts, share_channel_title, validate_profile_update, validate_share_invite,
+        profile_from_parts, share_channel_title, share_message_ttl_period, validate_profile_update, validate_share_invite,
         verify_download_size, ProgressReader, RawProfileUser,
     };
     use std::sync::{Arc, Mutex};
@@ -2330,6 +2344,14 @@ mod tests {
             1000
         )
         .is_err());
+    }
+
+    #[test]
+    fn share_message_ttl_rounds_up_to_days() {
+        assert_eq!(share_message_ttl_period(3600), 86_400);
+        assert_eq!(share_message_ttl_period(86_400), 86_400);
+        assert_eq!(share_message_ttl_period(604_800), 604_800);
+        assert_eq!(share_message_ttl_period(2_592_000), 2_592_000);
     }
 
     #[test]

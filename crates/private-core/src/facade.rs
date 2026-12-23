@@ -2026,7 +2026,7 @@ impl PrivateCore {
         let result = async {
             vault.download_file(&file_id, &tmp_file, &|_| {}).await?;
             let tg = vault.telegram();
-            let share = tg.create_share_channel(&entry.name, &entry.id).await?;
+            let share = tg.create_share_channel(&entry.name, &entry.id, duration_seconds).await?;
             // Sesudah channel ada, kegagalan apa pun wajib mencoba
             // menghapusnya: channel yatim berisi berkas asli tanpa
             // catatan = akses yang tidak bisa dicabut dari aplikasi.

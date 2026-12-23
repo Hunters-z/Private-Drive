@@ -99,8 +99,17 @@ aktif ada di Pengaturan, bagian Bagikan berkas: cabut akses
 mencabut tautan, menghapus pesan berkas, dan menghapus channel
 bagikannya. Kedaluwarsa tautan hanya menghentikan orang bergabung;
 yang sudah bergabung baru kehilangan akses sesudah channel
-dihapus, dan bagikan kedaluwarsa dibersihkan saat daftar bagikan
-dibuka. Berkas yang sudah diunduh penerima tidak bisa ditarik
+dihapus. Pesan berkas di channel bagikan memakai timer
+hapus-otomatis Telegram sesuai durasi pilihan, jadi Telegram
+menghapusnya sendiri walau aplikasi tertutup (pilihan 1 jam:
+timer Telegram minimum 1 hari sebagai pengaman terakhir, tautan
+tetap kedaluwarsa 1 jam). Channel bagikan yang kedaluwarsa
+terhapus otomatis saat aplikasi dibuka, selama aplikasi berjalan
+(dicek tiap menit), dan saat aplikasi kembali terlihat, tanpa
+perlu membuka daftar bagikan; menghapus channel kosong tepat pada
+detik kedaluwarsa selagi aplikasi tertutup/HP mati butuh server,
+yang tidak dipakai aplikasi ini. Berkas yang sudah diunduh
+penerima tidak bisa ditarik
 kembali. Titik
 tiganya selalu menurun, di tampilan kisi maupun daftar. Di
 kisi titik tiga sejajar nama berkas di bawah thumbnail, jadi

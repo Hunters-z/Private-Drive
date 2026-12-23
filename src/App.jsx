@@ -1304,6 +1304,35 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screen, activeAccountId]);
 
+  // Channel bagikan kedaluwarsa terhapus otomatis tanpa membuka
+  // Pengaturan: list_shares di backend membersihkan yang
+  // kedaluwarsa (cabut invite + hapus pesan + hapus channel).
+  // Dijalankan saat masuk manajer, tiap menit selama aplikasi
+  // terbuka, dan saat aplikasi kembali terlihat. Pesan berkasnya
+  // sendiri juga terhapus otomatis oleh timer Telegram di
+  // channel bagikan walau aplikasi tertutup; channel kosong
+  // tepat waktu persis saat aplikasi tertutup butuh server.
+  useEffect(() => {
+    if (demo || screen !== 'manager') return undefined;
+    let stopped = false;
+    const cleanup = async () => {
+      try {
+        const list = await callBackend('list_shares');
+        if (!stopped && Array.isArray(list)) setShares(list);
+      } catch { /* offline: dicoba lagi menit berikutnya */ }
+    };
+    cleanup();
+    const timer = window.setInterval(cleanup, 60000);
+    const onVisible = () => { if (document.visibilityState === 'visible') cleanup(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen, activeAccountId, demo]);
+
   // Tidak ada sidik jari yang ditunggu (layar setup/telepon, atau
   // brankas sudah terbuka): animasi splash boleh jalan sesudah
   // cek awal backend selesai.
@@ -1689,7 +1718,6 @@ export default function App() {
         if (cancelled || !status) return;
         setRememberStatus(status);
         if (!status.stored || passphraseMode !== 'unlock') {
-          // Tidak ada sidik jari yang ditunggu: animasi jalan.
           startCurtain();
         }
         if (
@@ -4695,8 +4723,11 @@ export default function App() {
               privat Telegram terpisah dengan tautan kedaluwarsa batas
               1 orang. Selama channel bagikan hidup berkas itu tidak
               terenkripsi Private di server Telegram. Cabut akses untuk
-              menghapus channelnya; yang sudah diunduh penerima tidak
-              bisa ditarik kembali.
+              menghapus channelnya; channel kedaluwarsa juga terhapus
+              otomatis saat aplikasi dibuka dan selama aplikasi
+              berjalan, pesan berkasnya terhapus otomatis oleh timer
+              Telegram. Yang sudah diunduh penerima tidak bisa
+              ditarik kembali.
               {demo ? ' Daftar di bawah contoh demo lokal.' : ''}
             </p>
             <div className="settings-list">
@@ -5431,7 +5462,11 @@ export default function App() {
               tidak terenkripsi di server Telegram. Yang sudah diunduh
               penerima tidak bisa ditarik kembali, dan yang sudah
               bergabung baru kehilangan akses sesudah akses dicabut atau
-              bagikan kedaluwarsa dibersihkan saat aplikasi dibuka.
+              bagikan kedaluwarsa dibersihkan. Pesan berkas terhapus
+              otomatis oleh Telegram sesuai durasi (pilihan 1 jam:
+              pengaman timer Telegram minimum 1 hari, tautan tetap
+              mati 1 jam), dan channelnya terhapus otomatis saat
+              aplikasi dibuka/dijalankan sesudah kedaluwarsa.
               {demo ? ' Ini demo lokal: tidak ada channel atau tautan asli.' : ''}
             </div>
             {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
