@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import incognitoIcon from './assets/incognito.png';
@@ -1223,7 +1224,9 @@ export default function App() {
 
   // Tema yang benar-benar tampil (system sudah diterjemahkan), untuk
   // ikon matahari/bulan di header.
-  const [resolvedTheme, setResolvedTheme] = useState('light');
+  const [resolvedTheme, setResolvedTheme] = useState(() =>
+    document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
+  );
 
   useEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)');
@@ -1243,6 +1246,125 @@ export default function App() {
     media.addEventListener('change', apply);
     return () => media.removeEventListener('change', apply);
   }, [theme]);
+
+  // Ganti tema dengan circular reveal: tema baru menyebar sebagai
+  // lingkaran dari tengah tombol yang diketuk (toggle matahari/bulan
+  // di header atau pilihan Sistem/Terang/Gelap di Pengaturan),
+  // memakai View Transitions API. Tanpa dukungan API itu atau saat
+  // reduced-motion, tema langsung berganti seperti biasa. Logika
+  // tema/penyimpanan tidak berubah: efek di atas tetap yang
+  // menerapkan dan menyimpan pilihan; di sini data-theme dipasang
+  // sinkron di dalam transisi agar potret tema barunya benar.
+  function changeTheme(next, event) {
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const nextResolved =
+      next === 'system' ? (media.matches ? 'dark' : 'light') : next;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (
+      nextResolved === resolvedTheme ||
+      reduced ||
+      typeof document.startViewTransition !== 'function'
+    ) {
+      setTheme(next);
+      return;
+    }
+    const rect = event?.currentTarget?.getBoundingClientRect?.();
+    const x = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
+    const y = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
+    const radius = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y),
+    );
+    const transition = document.startViewTransition(() => {
+      document.documentElement.dataset.theme = nextResolved;
+      document.documentElement.style.colorScheme = nextResolved;
+      flushSync(() => setTheme(next));
+    });
+    transition.ready
+      .then(() => {
+        document.documentElement.animate(
+          {
+            clipPath: [
+              `circle(0px at ${x}px ${y}px)`,
+              `circle(${radius}px at ${x}px ${y}px)`,
+            ],
+          },
+          {
+            duration: 300,
+            easing: 'cubic-bezier(.22,1,.36,1)',
+            pseudoElement: '::view-transition-new(root)',
+          },
+        );
+      })
+      .catch(() => {
+        // Transisi dilewati (mis. ketuk cepat): tema sudah terpasang.
+      });
+  }
+
+  // Motion premium "elemen dari tombol": modal, menu titik tiga,
+  // panel notifikasi, menu filter, aksi tombol +, dan bar pilihan
+  // membesar dari tengah tombol yang memicunya, bukan dari tengah
+  // layar. Titik pemicu dicatat saat pointer ditekan (atau Enter/
+  // Spasi pada tombol fokus), lalu MutationObserver memasang
+  // transform-origin relatif terhadap elemen yang baru muncul
+  // sebelum paint pertama, jadi animasi CSS-nya mulai dari tombol
+  // itu. Tanpa pemicu tercatat, origin fallback CSS yang berlaku.
+  // Reduced-motion: tidak dipasang sama sekali (animasi juga mati
+  // di CSS). Loading cincin tidak disentuh.
+  useEffect(() => {
+    let trigger = null;
+    const record = (el) => {
+      if (!el?.getBoundingClientRect) return;
+      const rect = el.getBoundingClientRect();
+      if (!rect.width) return;
+      trigger = {
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+        at: Date.now(),
+      };
+    };
+    const onPointerDown = (event) => {
+      record(
+        event.target.closest?.(
+          'button, [role="button"], .entry-main, .entry-card-main, .home-folder',
+        ),
+      );
+    };
+    const onKeyDown = (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      record(document.activeElement?.closest?.('button, [role="button"]'));
+    };
+    const selector =
+      '.modal, .entry-menu, .format-menu, .notif-panel, .fab-actions button, .selection-bar';
+    const observer = new MutationObserver((records) => {
+      if (!trigger || Date.now() - trigger.at > 1500) return;
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      for (const recordItem of records) {
+        for (const node of recordItem.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          const targets = [
+            ...(node.matches?.(selector) ? [node] : []),
+            ...node.querySelectorAll(selector),
+          ];
+          for (const target of targets) {
+            const rect = target.getBoundingClientRect();
+            if (!rect.width) continue;
+            const clamp = (value, size) =>
+              Math.min(size + 48, Math.max(-48, value));
+            target.style.transformOrigin = `${clamp(trigger.x - rect.left, rect.width)}px ${clamp(trigger.y - rect.top, rect.height)}px`;
+          }
+        }
+      }
+    });
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      observer.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -3492,7 +3614,9 @@ export default function App() {
     <button
       type="button"
       className="theme-toggle"
-      onClick={() => setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')}
+      onClick={(event) =>
+        changeTheme(resolvedTheme === 'dark' ? 'light' : 'dark', event)
+      }
       aria-label={resolvedTheme === 'dark' ? 'Ganti ke mode terang' : 'Ganti ke mode gelap'}
       title={resolvedTheme === 'dark' ? 'Mode terang' : 'Mode gelap'}
     >
@@ -4663,7 +4787,7 @@ export default function App() {
                     key={value}
                     className={theme === value ? 'theme-option active' : 'theme-option'}
                     aria-pressed={theme === value}
-                    onClick={() => setTheme(value)}
+                    onClick={(event) => changeTheme(value, event)}
                   >
                     {label}
                   </button>

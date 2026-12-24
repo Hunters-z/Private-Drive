@@ -12,7 +12,10 @@ Telegram, membuka brankas, unggah gambar, thumbnail, dan pemulihan
 isi brankas sudah terbukti di HP asli. Yang masih dalam pengetesan:
 thumbnail video dan berkas lama yang terisi bertahap, batas
 kecepatan Telegram (FLOOD_WAIT) yang dapat menunda unduhan dan
-thumbnail, serta multi-akun asli yang belum tuntas dites. APK tidak
+thumbnail, multi-akun asli yang belum tuntas dites, serta bagikan
+berkas lewat Telegram (channel terpisah, timer hapus-otomatis, dan
+penghapusan channel kedaluwarsa) yang belum dites di Telegram/HP
+asli. APK tidak
 ikut di repo ini. Rilis APK diunggah terpisah sebagai release asset.
 
 ## Cara kerja
@@ -56,7 +59,11 @@ Header hanya berisi salt dan verifier, bukan kunci.
    aplikasi Telegram, lalu kata sandi 2FA bila akun memakainya. Sesi
    tersimpan di `telegram.session` di folder yang sama. Berkas ini
    setara kunci akun, jadi jangan dibagikan atau di-backup
-   sembarangan. Bila sesi lama masih sah, langkah ini dilewati
+   sembarangan. Data aplikasi dimatikan dari backup cloud dan
+   transfer antar perangkat Android (`allowBackup=false` beserta
+   aturan ekstraksi data), jadi sesi dan kredensial tidak ikut
+   ter-backup ke Google; pindah HP berarti login ulang dan brankas
+   dipulihkan dari channel Telegram dengan passphrase yang sama. Bila sesi lama masih sah, langkah ini dilewati
    otomatis saat aplikasi dibuka.
 3. Isi passphrase. Aplikasi mencari channel broadcast privat berjudul
    persis `Private` dan membuatnya bila belum ada. Brankas di channel
@@ -95,7 +102,10 @@ berkedaluwarsa (1 jam, 24 jam, 7 hari, atau 30 hari) dengan batas
 mengunduh berkas; tautan bisa disalin, dibagikan, atau dibuka di
 Telegram dari aplikasi. Selama channel bagikan hidup, berkas itu
 tidak terenkripsi Private di server Telegram. Daftar bagikan
-aktif ada di Pengaturan, bagian Bagikan berkas: cabut akses
+aktif ada di Pengaturan, bagian Bagikan berkas (catatan bagikan
+`shares.json` di HP mode `0600`; bila berkas itu rusak aplikasi
+berhenti dengan pesan jelas dan tidak menimpanya, agar channel
+bagikan lama tidak jadi yatim tanpa jalan cabut): cabut akses
 mencabut tautan, menghapus pesan berkas, dan menghapus channel
 bagikannya. Kedaluwarsa tautan hanya menghentikan orang bergabung;
 yang sudah bergabung baru kehilangan akses sesudah channel
@@ -184,7 +194,13 @@ Telegram. Username dan nomor tampil hanya-baca.
 Warna aplikasi satu aksen biru solid tanpa gradien. Mode tampilan
 Sistem, Terang, atau Gelap dipilih di Pengaturan dan tersimpan
 lokal. Sistem mengikuti HP. Ikon matahari atau bulan di pojok kanan
-header mengganti terang dan gelap sekali ketuk.
+header mengganti terang dan gelap sekali ketuk. Pergantian tema
+tampil sebagai circular reveal: tema baru menyebar sebagai lingkaran
+dari tombol yang diketuk (toggle header maupun pilihan di
+Pengaturan), memakai View Transitions API. Bila WebView tidak
+mendukungnya atau reduced-motion aktif, tema berganti langsung
+tanpa animasi. Lingkaran temanya menyebar 300ms ease-out dari
+tengah tombol yang diketuk.
 
 Unggah memakai dialog pilih berkas. Path dikirim ke Rust, isi
 berkas tidak melewati frontend. Di Android, dialog mengembalikan
@@ -216,11 +232,21 @@ yang sama terbang menyusut ke header layar pertama. Splash native
 Android dan splash awal WebView juga putih polos, jadi tidak ada
 kilatan warna lain sebelum animasi. Bila cek awal backend lebih
 lama dari animasinya, cincin berputar mengelilingi logo sampai
-layar pertama siap. Animasi lain di aplikasi memakai pola yang
-sama: daftar masuk berurutan, ikon tab aktif melompat kecil,
-tombol + berputar jadi x saat di-tap, dan viewer membesar dari
-tengah. Semua animasi mati bila reduced motion aktif, dan loading
-tetap hanya cincin berputar di logo.
+layar pertama siap. Animasi lain di aplikasi memakai motion
+premium yang sama di semua layar: elemen masuk 200 sampai 300ms
+ease-out, daftar dan isi halaman masuk berurutan dengan jeda
+50ms antaritem (jeda dibatasi 300ms agar daftar panjang tidak
+terasa lambat), dan tidak ada gerak yang berjalan terus-menerus.
+Semua tombol menyusut ke skala 0,96 saat ditekan lalu kembali
+dengan spring halus saat dilepas, termasuk tombol lebar, kartu
+folder, titik tiga kecil, dan tombol + yang berputar jadi x saat
+di-tap. Modal, menu titik tiga, panel notifikasi, menu filter,
+aksi tombol +, dan bar pilihan membesar dari tombol yang
+memicunya, bukan dari tengah layar. Ikon tab aktif melompat
+kecil dan viewer membesar lembut. Semua animasi itu mati bila
+reduced motion aktif, termasuk circular reveal tema, dan loading
+tetap hanya cincin berputar di logo. Tempo animasi splash tidak
+berubah.
 
 Command shell yang dipakai frontend, dengan argumen camelCase dari
 JS dan error selalu string: `app_status`, `setup_credentials`,
@@ -232,7 +258,8 @@ JS dan error selalu string: `app_status`, `setup_credentials`,
 `passphrase_remember_store`, `passphrase_remember_unlock`,
 `passphrase_remember_clear`, `write_passphrase_backup`,
 `change_passphrase`, `rename_entry`, `move_entry`,
-`download_folder`, `add_account`, `switch_account`,
+`move_entries`, `download_folder`, `share_file`, `list_shares`,
+`revoke_share`, `add_account`, `switch_account`,
 `remove_account`, `get_profile`, `update_profile`,
 `set_profile_photo`, `clear_local_profile`, `rename_account`.
 `login_*` mengembalikan
@@ -453,11 +480,10 @@ sengaja disimpan di channel sebagai jalan pemulihan. Reset brankas
 membersihkan semuanya. Ganti passphrase menghapus header dan revisi
 manifest lama agar passphrase lama tidak bisa membuka lagi.
 
-Tombol kembali dan kustomisasi akun belum terverifikasi di HP asli.
-Back mengandalkan perilaku bawaan WebView Tauri, yaitu munduri
-history bila ada dan keluar bila tidak, ditambah entri penjaga
-frontend. Di browser demo sudah teruji lewat back browser. Di
-Android asli belum. Kustomisasi akun bersifat lokal Private dan
+Kustomisasi akun belum terverifikasi tuntas di HP asli.
+Tombol kembali Android ditangani callback native di `MainActivity`
+yang memanggil frontend (lihat di atas); di browser demo perilakunya
+lewat back browser dan entri penjaga history. Kustomisasi akun bersifat lokal Private dan
 tidak mengubah Telegram. Sinkron awal nama, bio, dan foto dari akun
 asli serta thumbnail dan progres unggah di HP asli belum terbukti.
 

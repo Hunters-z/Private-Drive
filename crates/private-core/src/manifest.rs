@@ -174,7 +174,14 @@ impl Manifest {
     }
 
     pub fn add(&mut self, entry: Entry) -> Result<()> {
-        if entry.name.trim().is_empty() || entry.name.contains('/') {
+        let name = entry.name.trim();
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || entry.name.contains('/')
+            || entry.name.contains('\\')
+            || entry.name.chars().any(|c| c.is_control())
+        {
             return Err(Error::InvalidInput("invalid entry name".into()));
         }
         if let Some(pid) = &entry.parent_id {
@@ -200,6 +207,8 @@ impl Manifest {
     pub fn rename(&mut self, id: &str, new_name: &str) -> Result<()> {
         let new_name = new_name.trim();
         if new_name.is_empty()
+            || new_name == "."
+            || new_name == ".."
             || new_name.contains('/')
             || new_name.contains('\\')
             || new_name.chars().any(|c| c.is_control())
@@ -236,7 +245,15 @@ impl Manifest {
     pub fn move_to(&mut self, id: &str, new_parent: Option<String>) -> Result<()> {
         if let Some(pid) = &new_parent {
             let mut cursor = Some(pid.clone());
+            let mut seen = std::collections::HashSet::new();
             while let Some(cur) = cursor {
+                // Manifest rusak dengan siklus parent tidak boleh
+                // membuat aplikasi berputar selamanya di sini.
+                if !seen.insert(cur.clone()) {
+                    return Err(Error::Manifest(
+                        "struktur folder rusak (siklus folder induk)".into(),
+                    ));
+                }
                 if cur == id {
                     return Err(Error::InvalidInput(
                         "cannot move a folder into itself or its descendant".into(),
@@ -658,7 +675,9 @@ mod tests {
             Some(fid.as_str())
         );
         // Folder ke subfoldernya sendiri dalam batch juga batal total.
-        assert!(m.move_many(&[fid.clone()], Some(dest_id)).is_ok());
+        assert!(m
+            .move_many(std::slice::from_ref(&fid), Some(dest_id))
+            .is_ok());
         assert!(m.move_many(&[], None).is_err());
     }
 
@@ -671,5 +690,27 @@ mod tests {
         assert!(m.move_to(&fid, Some(sub_id)).is_err());
         assert!(m.move_to(&fid, Some(fid.clone())).is_err());
         assert!(m.move_to(&fid, None).is_ok());
+    }
+
+    #[test]
+    fn dot_names_and_parent_cycle_rejected() {
+        let (mut m, fid, file_id) = sample();
+        assert!(m.rename(&fid, "..").is_err());
+        assert!(m.rename(&file_id, ".").is_err());
+        assert!(m.add(Entry::new_folder("..", None)).is_err());
+        assert!(m.add(Entry::new_folder("a\\b", None)).is_err());
+        // Siklus parent dari manifest rusak: move harus error,
+        // bukan berputar selamanya.
+        let other = Entry::new_folder("Lain", None);
+        let other_id = other.id.clone();
+        m.add(other).unwrap();
+        for e in m.entries.iter_mut() {
+            if e.id == fid {
+                e.parent_id = Some(other_id.clone());
+            } else if e.id == other_id {
+                e.parent_id = Some(fid.clone());
+            }
+        }
+        assert!(m.move_to(&file_id, Some(fid)).is_err());
     }
 }

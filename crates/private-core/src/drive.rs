@@ -1529,7 +1529,7 @@ impl Vault {
                 .filter(|e| !e.deleted && e.parent_id.as_deref() == Some(id.as_str()))
                 .cloned()
                 .collect();
-            children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            children.sort_by_key(|c| c.name.to_lowercase());
             for child in children {
                 let child_path = format!("{prefix}/{}", zip_segment(&child.name));
                 match child.kind {

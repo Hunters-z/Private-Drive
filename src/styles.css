@@ -18,6 +18,15 @@
   --r-lg: 16px;
   --r-xl: 20px;
   --r-pill: 999px;
+  /* Motion premium: masuk ease-out 200-300ms, stagger 50ms,
+     tombol menyusut ke 0,96 lalu kembali dengan spring. */
+  --motion-ease-out: cubic-bezier(.22,1,.36,1);
+  --motion-spring: cubic-bezier(.34,1.56,.64,1);
+  --motion-spring-soft: cubic-bezier(.22,1.18,.36,1);
+  --motion-fast: 200ms;
+  --motion-base: 260ms;
+  --motion-slow: 300ms;
+  --motion-stagger: 50ms;
   font-family:
     Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
     "Helvetica Neue", Arial, sans-serif;
@@ -1403,6 +1412,16 @@ html,body{background:var(--page);color:var(--text)}
   justify-content:center;cursor:pointer;padding:0;flex:none}
 .theme-toggle:active{background:var(--card)}
 .theme-toggle:focus,.theme-toggle:focus-visible{outline:none;box-shadow:none}
+
+/* Circular reveal ganti tema: matikan fade bawaan View Transitions,
+   tema baru (lapisan atas) dibuka sebagai lingkaran menyebar dari
+   tombol yang diketuk lewat clip-path yang dianimasikan di App.jsx.
+   Tanpa API itu tema berganti langsung; reduced-motion juga langsung
+   (dijaga di JS). Loading cincin dan menu titik tiga tidak disentuh. */
+::view-transition-old(root),::view-transition-new(root){
+  animation:none;mix-blend-mode:normal}
+::view-transition-old(root){z-index:1}
+::view-transition-new(root){z-index:2}
 .avatar-user{overflow:hidden}
 .avatar-user img{width:100%;height:100%;object-fit:cover;display:block;border-radius:50%}
 .avatar-user:focus,.avatar-user:focus-visible{outline:none;box-shadow:none}
@@ -1607,9 +1626,13 @@ html,body{background:var(--page);color:var(--text)}
   .boot-ring{animation:none !important}
 }
 
-/* ---------- Animasi pilihan: tombol memantul + modal membesar ----------
+/* ---------- Motion premium: tombol 0,96 + spring, elemen dari tombol ----------
    CSS murni, tanpa library/package animasi tambahan, dan TIDAK
    menyentuh loading di atas (tetap hanya cincin berputar di logo).
+   Masuk ease-out 200-300ms, stagger 50ms; modal/menu/panel/sheet
+   membesar dari tombol pemicunya (transform-origin dipasang JS di
+   App.jsx dari rect tombol yang diketuk, fallback sudut asal di
+   bawah bila tidak ada pemicu, mis. dibuka lewat keyboard lama).
    Memakai properti `scale` terpisah dari `transform` agar tidak
    menimpa transform yang sudah ada (FAB berputar 45deg saat terbuka,
    tombol + navigasi bawah bergeser naik, menu titik tiga desktop
@@ -1624,10 +1647,11 @@ html,body{background:var(--page);color:var(--text)}
 .home-view-toggle,.category-chip,.home-folder,.account-button,
 .theme-option,.selection-action,.viewer-button,.zoom-level,
 .toggle-button,.crumb,.entry-menu button,.format-option,
-.avatar-user,.notif-item{
-  transition:scale 300ms cubic-bezier(.34,1.56,.64,1),
+.avatar-user,.notif-item,.dots-button,.move-option,
+.selection-cancel,.profile-photo-button,.viewer-nav{
+  transition:scale var(--motion-slow) var(--motion-spring),
     background-color 140ms ease,border-color 140ms ease,
-    transform 200ms ease;
+    transform var(--motion-fast) var(--motion-ease-out);
 }
 .button:active:not(:disabled),.icon-button:active:not(:disabled),
 .text-button:active:not(:disabled),
@@ -1648,44 +1672,50 @@ html,body{background:var(--page);color:var(--text)}
 .entry-menu button:active:not(:disabled),
 .format-option:active:not(:disabled),
 .avatar-user:active:not(:disabled),
-.notif-item:active:not(:disabled){
-  scale:.95;
-  transition-duration:90ms,140ms,140ms,200ms;
+.notif-item:active:not(:disabled),
+.dots-button:active:not(:disabled),
+.move-option:active:not(:disabled),
+.selection-cancel:active:not(:disabled),
+.profile-photo-button:active:not(:disabled),
+.viewer-nav:active:not(:disabled){
+  scale:.96;
+  /* Tekan masuk cepat ease-out; lepasnya spring 300ms di atas. */
+  transition-duration:100ms,140ms,140ms,200ms;
+  transition-timing-function:var(--motion-ease-out),ease,ease,var(--motion-ease-out);
 }
-/* Tombol lebar/kartu menyusut lebih sedikit agar tidak terasa goyang. */
+/* Semua tombol sama: menyusut ke 0,96, termasuk tombol lebar,
+   kartu folder, titik tiga kecil 18x26, dan tombol + di bawah. */
 .button-block:active:not(:disabled),
-.home-folder:active:not(:disabled){scale:.98}
-/* Titik tiga kecil 18x26: susut lebih dalam agar tetap terasa. */
-.dots-button:active:not(:disabled){scale:.88}
+.home-folder:active:not(:disabled){scale:.96}
 
 /* Modal membesar lembut dari tengah dengan settle kecil;
    latarnya memudar masuk. */
 .modal-backdrop{animation:private-fade-in 200ms ease both}
 .modal{
-  animation:private-grow-in 320ms cubic-bezier(.22,1.18,.36,1) both;
+  animation:private-grow-in var(--motion-slow) var(--motion-spring-soft) both;
   transform-origin:center;
 }
 @keyframes private-fade-in{from{opacity:0}to{opacity:1}}
 @keyframes private-grow-in{
-  from{opacity:0;scale:.93}
-  60%{opacity:1;scale:1.012}
+  from{opacity:0;scale:.96}
+  60%{opacity:1;scale:1.008}
   to{opacity:1;scale:1}
 }
 
 /* Bottom sheet (menu titik tiga, bilah pilihan, aksi +) membesar
    lembut dari tepi bawah; menu/panel kecil dari sudut asalnya. */
 .entry-menu,.selection-bar,.fab-actions button{
-  animation:private-sheet-in 300ms cubic-bezier(.22,1.18,.36,1) both;
+  animation:private-sheet-in 280ms var(--motion-spring-soft) both;
   transform-origin:50% 100%;
 }
-.fab-actions button:nth-child(2){animation-delay:45ms}
+.fab-actions button:nth-child(2){animation-delay:var(--motion-stagger)}
 @keyframes private-sheet-in{
-  from{opacity:0;scale:.95}
-  60%{opacity:1;scale:1.008}
+  from{opacity:0;scale:.96}
+  60%{opacity:1;scale:1.006}
   to{opacity:1;scale:1}
 }
 .format-menu,.notif-panel{
-  animation:private-grow-in 260ms cubic-bezier(.22,1.18,.36,1) both;
+  animation:private-grow-in var(--motion-base) var(--motion-spring-soft) both;
   transform-origin:top right;
 }
 
@@ -1697,7 +1727,8 @@ html,body{background:var(--page);color:var(--text)}
   .home-view-toggle,.category-chip,.home-folder,.account-button,
   .theme-option,.selection-action,.viewer-button,.zoom-level,
   .toggle-button,.crumb,.entry-menu button,.format-option,
-  .avatar-user,.notif-item{transition:none}
+  .avatar-user,.notif-item,.dots-button,.move-option,
+  .selection-cancel,.profile-photo-button,.viewer-nav{transition:none}
   .button:active:not(:disabled),.icon-button:active:not(:disabled),
   .text-button:active:not(:disabled),
   .bottom-nav-plus:active:not(:disabled),
@@ -1720,7 +1751,11 @@ html,body{background:var(--page);color:var(--text)}
   .avatar-user:active:not(:disabled),
   .notif-item:active:not(:disabled),
   .button-block:active:not(:disabled),
-  .dots-button:active:not(:disabled){scale:1}
+  .dots-button:active:not(:disabled),
+  .move-option:active:not(:disabled),
+  .selection-cancel:active:not(:disabled),
+  .profile-photo-button:active:not(:disabled),
+  .viewer-nav:active:not(:disabled){scale:1}
   .modal-backdrop,.modal,.entry-menu,.selection-bar,
   .fab-actions button,.format-menu,.notif-panel{animation:none !important}
 }
@@ -1806,59 +1841,53 @@ html,body{background:var(--page);color:var(--text)}
   .curtain-shared-content .brand-name{opacity:1}
 }
 
-/* ---------- Animasi lainnya dibuat menarik ----------
-   Lanjutan splash shared element putih + tombol memantul + modal
-   membesar: transisi antar-tab/folder, isi halaman dan daftar
-   masuk berurutan (stagger), navigasi bawah, tombol +, viewer,
-   notifikasi, dan layar masuk. CSS murni tanpa library/package,
-   hanya opacity/transform/scale (tidak menggeser layout), durasi
-   singkat, dan SEMUA mati saat reduced-motion. Loading tidak
-   disentuh: tetap hanya cincin berputar di logo. */
+/* ---------- Motion premium: halaman, daftar, navigasi, viewer ----------
+   Transisi antar-tab/folder, isi halaman dan daftar masuk
+   berurutan (stagger 50ms, jeda dibatasi 300ms), navigasi bawah,
+   tombol +, viewer, notifikasi, dan layar masuk. CSS murni tanpa
+   library/package, hanya opacity/transform/scale (tidak menggeser
+   layout), durasi 200-300ms ease-out/spring, tanpa gerak abadi,
+   dan SEMUA mati saat reduced-motion. Splash + loading tidak
+   disentuh: tempo splash seperti semula, loading tetap hanya
+   cincin berputar di logo. */
 @keyframes private-rise-in{
-  from{opacity:0;transform:translateY(14px)}
+  from{opacity:0;transform:translateY(10px)}
   to{opacity:1;transform:none}}
 @keyframes private-pop-in{
-  0%{opacity:0;scale:.6}
-  60%{opacity:1;scale:1.15}
+  0%{opacity:0;scale:.92}
+  60%{opacity:1;scale:1.04}
   100%{opacity:1;scale:1}}
 @keyframes private-nav-pop{
-  0%{transform:translateY(3px) scale(.82)}
-  55%{transform:translateY(-3px) scale(1.14)}
+  0%{transform:translateY(2px) scale(.92)}
+  55%{transform:translateY(-2px) scale(1.06)}
   100%{transform:none}}
-@keyframes private-float{
-  0%,100%{transform:translateY(0)}
-  50%{transform:translateY(-6px)}}
-@keyframes private-drift{
-  from{transform:translate(0,0) rotate(0deg)}
-  to{transform:translate(-8px,-6px) rotate(-3deg)}}
 @keyframes private-viewer-in{
   from{opacity:0;scale:.96}
   to{opacity:1;scale:1}}
 @keyframes private-fab-in{
-  from{opacity:0;transform:translateY(16px) scale(.92)}
-  60%{opacity:1;transform:translateY(-2px) scale(1.02)}
+  from{opacity:0;transform:translateY(12px) scale(.96)}
+  60%{opacity:1;transform:translateY(-1px) scale(1.01)}
   to{opacity:1;transform:none}}
 
 /* Halaman/tab: judul, toolbar, dan isi naik memudar berurutan
    tiap tab dibuka atau folder berganti. */
 .fm-page,.breadcrumb,.fm-heading,.fm-toolbar{
-  animation:private-rise-in 420ms cubic-bezier(.22,1,.36,1) backwards}
-.fm-heading{animation-delay:40ms}
-.fm-toolbar{animation-delay:80ms}
-.home-hero>*{animation:private-rise-in 460ms cubic-bezier(.22,1,.36,1) backwards}
-.home-hero>*:nth-child(2){animation-delay:60ms}
-.home-hero>*:nth-child(3){animation-delay:120ms}
-.home-hero>*:nth-child(4){animation-delay:180ms}
-.home-hero>*:nth-child(5){animation-delay:230ms}
-.home-hero>*:nth-child(6){animation-delay:280ms}
-.home-hero>*:nth-child(7){animation-delay:320ms}
-.home-hero>*:nth-child(8){animation-delay:360ms}
-.home-hero>*:nth-child(n+9){animation-delay:400ms}
+  animation:private-rise-in 280ms var(--motion-ease-out) backwards}
+.fm-heading{animation-delay:var(--motion-stagger)}
+.fm-toolbar{animation-delay:100ms}
+.home-hero>*{animation:private-rise-in 280ms var(--motion-ease-out) backwards}
+.home-hero>*:nth-child(2){animation-delay:50ms}
+.home-hero>*:nth-child(3){animation-delay:100ms}
+.home-hero>*:nth-child(4){animation-delay:150ms}
+.home-hero>*:nth-child(5){animation-delay:200ms}
+.home-hero>*:nth-child(6){animation-delay:250ms}
+.home-hero>*:nth-child(7){animation-delay:300ms}
+.home-hero>*:nth-child(8){animation-delay:300ms}
+.home-hero>*:nth-child(n+9){animation-delay:300ms}
 
 /* Kartu total tersimpan: ikon memantul masuk, motif incognito
    di latar bergeser sangat pelan (tidak mengganggu teks). */
-.storage-card-icon{animation:private-pop-in 520ms cubic-bezier(.34,1.56,.64,1) 140ms both}
-.storage-incognito-bg{animation:private-drift 7s ease-in-out infinite alternate}
+.storage-card-icon{animation:private-pop-in var(--motion-slow) var(--motion-spring) 100ms both}
 
 /* Daftar/kisi berkas, folder, kategori, pengaturan, transfer,
    notifikasi: masuk satu-satu berurutan, jeda dibatasi supaya
@@ -1867,37 +1896,37 @@ html,body{background:var(--page);color:var(--text)}
 .home-folders>.home-folder,.category-chips>.category-chip,
 .settings-list>.settings-row,.transfer-list>.transfer-item,
 .notif-list>li,.auth-form>*{
-  animation:private-rise-in 440ms cubic-bezier(.22,1,.36,1) backwards}
+  animation:private-rise-in 280ms var(--motion-ease-out) backwards}
 .entry-list>.entry-row:nth-child(2),.entry-grid>.entry-card:nth-child(2),
 .home-folders>.home-folder:nth-child(2),.category-chips>.category-chip:nth-child(2),
 .settings-list>.settings-row:nth-child(2),.transfer-list>.transfer-item:nth-child(2),
-.notif-list>li:nth-child(2),.auth-form>*:nth-child(2){animation-delay:45ms}
+.notif-list>li:nth-child(2),.auth-form>*:nth-child(2){animation-delay:50ms}
 .entry-list>.entry-row:nth-child(3),.entry-grid>.entry-card:nth-child(3),
 .home-folders>.home-folder:nth-child(3),.category-chips>.category-chip:nth-child(3),
 .settings-list>.settings-row:nth-child(3),.transfer-list>.transfer-item:nth-child(3),
-.notif-list>li:nth-child(3),.auth-form>*:nth-child(3){animation-delay:90ms}
+.notif-list>li:nth-child(3),.auth-form>*:nth-child(3){animation-delay:100ms}
 .entry-list>.entry-row:nth-child(4),.entry-grid>.entry-card:nth-child(4),
 .home-folders>.home-folder:nth-child(4),.category-chips>.category-chip:nth-child(4),
 .settings-list>.settings-row:nth-child(4),.transfer-list>.transfer-item:nth-child(4),
-.notif-list>li:nth-child(4),.auth-form>*:nth-child(4){animation-delay:135ms}
+.notif-list>li:nth-child(4),.auth-form>*:nth-child(4){animation-delay:150ms}
 .entry-list>.entry-row:nth-child(5),.entry-grid>.entry-card:nth-child(5),
 .home-folders>.home-folder:nth-child(5),.category-chips>.category-chip:nth-child(5),
 .settings-list>.settings-row:nth-child(5),.transfer-list>.transfer-item:nth-child(5),
-.notif-list>li:nth-child(5),.auth-form>*:nth-child(5){animation-delay:180ms}
+.notif-list>li:nth-child(5),.auth-form>*:nth-child(5){animation-delay:200ms}
 .entry-list>.entry-row:nth-child(6),.entry-grid>.entry-card:nth-child(6),
 .home-folders>.home-folder:nth-child(6),.category-chips>.category-chip:nth-child(6),
 .settings-list>.settings-row:nth-child(6),.transfer-list>.transfer-item:nth-child(6),
-.notif-list>li:nth-child(6),.auth-form>*:nth-child(6){animation-delay:225ms}
+.notif-list>li:nth-child(6),.auth-form>*:nth-child(6){animation-delay:250ms}
 .entry-list>.entry-row:nth-child(n+7),.entry-grid>.entry-card:nth-child(n+7),
 .home-folders>.home-folder:nth-child(n+7),.category-chips>.category-chip:nth-child(n+7),
 .settings-list>.settings-row:nth-child(n+7),.transfer-list>.transfer-item:nth-child(n+7),
-.notif-list>li:nth-child(n+7),.auth-form>*:nth-child(n+7){animation-delay:270ms}
+.notif-list>li:nth-child(n+7),.auth-form>*:nth-child(n+7){animation-delay:300ms}
 
 /* Thumbnail memudar masuk saat termuat; centang pilihan dan
    badge memantul; baris terpilih berubah warna halus. */
-.thumb-img{animation:private-fade-in 360ms ease both}
+.thumb-img{animation:private-fade-in 240ms var(--motion-ease-out) both}
 .selected-check,.notif-badge,.nav-badge{
-  animation:private-pop-in 380ms cubic-bezier(.34,1.56,.64,1) both}
+  animation:private-pop-in var(--motion-slow) var(--motion-spring) both}
 .entry-row,.entry-card{transition:background-color 180ms ease,border-color 180ms ease}
 
 /* Navigasi bawah: ikon tab aktif melompat kecil + titik penanda
@@ -1906,32 +1935,31 @@ html,body{background:var(--page);color:var(--text)}
 .bottom-nav-item{position:relative}
 .bottom-nav-item.active>svg,.bottom-nav-item.active .nav-icon-wrap,
 .bottom-nav-item.active .nav-settings-icon{
-  animation:private-nav-pop 420ms cubic-bezier(.34,1.56,.64,1) both}
+  animation:private-nav-pop var(--motion-slow) var(--motion-spring) both}
 .bottom-nav-item::after{content:"";position:absolute;bottom:1px;left:50%;
   width:5px;height:5px;border-radius:50%;background:var(--accent);
-  translate:-50% 0;scale:0;transition:scale 260ms cubic-bezier(.34,1.56,.64,1)}
+  translate:-50% 0;scale:0;transition:scale var(--motion-base) var(--motion-spring)}
 .bottom-nav-item.active::after{scale:1}
-.bottom-nav-plus{transition:transform 360ms cubic-bezier(.34,1.4,.64,1),
-  scale 300ms cubic-bezier(.34,1.56,.64,1),background-color 160ms ease}
-.bottom-nav-plus svg{transition:transform 360ms cubic-bezier(.34,1.4,.64,1)}
+.bottom-nav-plus{transition:transform 280ms var(--motion-spring-soft),
+  scale var(--motion-slow) var(--motion-spring),background-color 160ms ease}
+.bottom-nav-plus svg{transition:transform 280ms var(--motion-spring-soft)}
 .bottom-nav-plus.open svg{transform:rotate(45deg)}
-.fab-actions button{animation:private-fab-in 340ms cubic-bezier(.22,1.18,.36,1) both}
-.fab-actions button:nth-child(2){animation-delay:55ms}
+.fab-actions button{animation:private-fab-in 280ms var(--motion-spring-soft) both}
+.fab-actions button:nth-child(2){animation-delay:var(--motion-stagger)}
 
 /* Search: cincin fokus dan ikon bergerak halus. */
 .search-box{transition:outline-color 180ms ease,box-shadow 180ms ease}
-.search-box .search-leading{transition:transform 220ms ease,color 180ms ease}
+.search-box .search-leading{transition:transform var(--motion-fast) var(--motion-ease-out),color 180ms ease}
 .search-box:focus-within .search-leading{transform:scale(1.12);color:var(--accent)}
 
 /* Pemberitahuan turun memudar; keadaan kosong ikonnya melayang
    pelan; langkah login terisi membesar dari kiri. */
-.alert{animation:private-rise-in 340ms cubic-bezier(.22,1,.36,1) both}
-.empty-state{animation:private-rise-in 440ms cubic-bezier(.22,1,.36,1) backwards}
-.empty-state>svg{animation:private-float 2.8s ease-in-out infinite}
+.alert{animation:private-rise-in var(--motion-base) var(--motion-ease-out) both}
+.empty-state{animation:private-rise-in 280ms var(--motion-ease-out) backwards}
 .step-track .step{transform-origin:left;transition:background-color 300ms ease}
-.step-track .step.done{animation:private-rise-in 420ms ease both}
-.crumb.current{animation:private-pop-in 360ms cubic-bezier(.34,1.56,.64,1) both}
-.theme-toggle svg{transition:transform 320ms cubic-bezier(.34,1.56,.64,1)}
+.step-track .step.done{animation:private-rise-in 280ms var(--motion-ease-out) both}
+.crumb.current{animation:private-pop-in 280ms var(--motion-spring) both}
+.theme-toggle svg{transition:transform 240ms var(--motion-spring)}
 .theme-toggle:active svg{transform:rotate(40deg) scale(.9)}
 
 /* Viewer: latar memudar, media membesar lembut dari tengah
@@ -1939,13 +1967,13 @@ html,body{background:var(--page);color:var(--text)}
    atas/bawah meluncur masuk. */
 .viewer{animation:private-fade-in 240ms ease both}
 .viewer-image,.viewer-video,.viewer-media{
-  animation:private-viewer-in 380ms cubic-bezier(.22,1,.36,1) both}
-.viewer-top{animation:private-rise-in 340ms ease both}
-.viewer-bottom{animation:private-rise-in 340ms ease 60ms both}
+  animation:private-viewer-in 280ms var(--motion-ease-out) both}
+.viewer-top{animation:private-rise-in var(--motion-base) var(--motion-ease-out) both}
+.viewer-bottom{animation:private-rise-in var(--motion-base) var(--motion-ease-out) var(--motion-stagger) both}
 
 @media (prefers-reduced-motion:reduce){
   .fm-page,.breadcrumb,.fm-heading,.fm-toolbar,.home-hero>*,
-  .storage-card-icon,.storage-incognito-bg,
+  .storage-card-icon,
   .entry-list>.entry-row,.entry-grid>.entry-card,
   .home-folders>.home-folder,.category-chips>.category-chip,
   .settings-list>.settings-row,.transfer-list>.transfer-item,
@@ -1953,7 +1981,7 @@ html,body{background:var(--page);color:var(--text)}
   .notif-badge,.nav-badge,.bottom-nav-item.active>svg,
   .bottom-nav-item.active .nav-icon-wrap,
   .bottom-nav-item.active .nav-settings-icon,
-  .fab-actions button,.alert,.empty-state,.empty-state>svg,
+  .fab-actions button,.alert,.empty-state,
   .step-track .step.done,.crumb.current,.viewer,.viewer-image,
   .viewer-video,.viewer-media,.viewer-top,.viewer-bottom{
     animation:none !important}
@@ -1977,14 +2005,14 @@ html,body{background:var(--page);color:var(--text)}
    ikon berputar membesar jadi x, dan cincin denyut menyebar
    sekali saat aksi terbuka. */
 .bottom-nav-plus{position:relative}
-.bottom-nav-plus:active:not(:disabled){scale:.88}
-.bottom-nav-plus.open{animation:private-plus-tap 420ms cubic-bezier(.34,1.56,.64,1) both}
+.bottom-nav-plus:active:not(:disabled){scale:.96}
+.bottom-nav-plus.open{animation:private-plus-tap var(--motion-slow) var(--motion-spring) both}
 .bottom-nav-plus.open::after{content:"";position:absolute;inset:0;
   border-radius:inherit;border:2px solid var(--accent);pointer-events:none;
-  animation:private-plus-ring 520ms ease-out both}
+  animation:private-plus-ring var(--motion-slow) var(--motion-ease-out) both}
 .bottom-nav-plus.open svg{transform:rotate(45deg) scale(1.08)}
 @keyframes private-plus-tap{
-  0%{scale:.88}55%{scale:1.08}100%{scale:1}}
+  0%{scale:.96}55%{scale:1.04}100%{scale:1}}
 @keyframes private-plus-ring{
   from{opacity:.55;scale:1}to{opacity:0;scale:1.45}}
 @media (prefers-reduced-motion:reduce){

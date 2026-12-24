@@ -1824,9 +1824,7 @@ impl TelegramDrive {
                     // dihormati + ditampilkan sebagai hitung mundur,
                     // bukan nama RPC mentah seperti sebelumnya.
                     if err.name.to_ascii_uppercase().contains("FLOOD") {
-                        return Err(flood_wait_error(
-                            err.value.and_then(|v| u64::try_from(v).ok()).unwrap_or(60),
-                        ));
+                        return Err(flood_wait_error(err.value.map(u64::from).unwrap_or(60)));
                     }
                     return Err(Error::Telegram(format!(
                         "{} (strategi {}, dc {}, offset {offset} dari {} byte)",
@@ -2027,8 +2025,8 @@ mod tests {
         download_strategy_should_fallback, download_timeout, empty_chunk_error,
         ensure_share_channel_target, flood_wait_error, friendly_telegram_error, is_network_error,
         is_vault_channel_candidate, parse_flood_wait_seconds, pick_new_channel_id,
-        profile_from_parts, share_channel_title, share_message_ttl_period, validate_profile_update, validate_share_invite,
-        verify_download_size, ProgressReader, RawProfileUser,
+        profile_from_parts, share_channel_title, share_message_ttl_period, validate_profile_update,
+        validate_share_invite, verify_download_size, ProgressReader, RawProfileUser,
     };
     use std::sync::{Arc, Mutex};
     use tokio::io::AsyncReadExt;

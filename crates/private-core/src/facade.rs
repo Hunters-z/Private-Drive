@@ -68,7 +68,7 @@ const THUMB_DIR: &str = "thumbs";
 const LOCAL_PROFILE_FILE: &str = "private-profile.json";
 /// Catatan bagikan B1 per akun: channel bagikan terpisah, tautan
 /// undangan, dan kedaluwarsanya. Berisi PackedChat (access_hash)
-/// + tautan undangan, jadi ditulis mode 0600 di folder privat
+/// dan tautan undangan, jadi ditulis mode 0600 di folder privat
 /// aplikasi dan tidak pernah dikirim utuh ke frontend.
 const SHARES_FILE: &str = "shares.json";
 /// Durasi bagikan yang ditawarkan UI (detik): 1 jam, 24 jam,
@@ -318,11 +318,21 @@ fn share_expires_at(now: i64, duration_seconds: i64) -> Option<i64> {
     }
 }
 
-fn load_shares_from(path: &Path) -> Vec<ShareRecord> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default()
+/// Baca catatan bagikan. Berkas belum ada = belum ada bagikan.
+/// Berkas ada tapi rusak TIDAK boleh dibaca sebagai kosong:
+/// catatan itu satu-satunya jalan mencabut channel bagikan
+/// berisi berkas asli, jadi menimpanya dengan daftar kosong
+/// membuat channel yatim yang tidak bisa dicabut dari aplikasi.
+fn load_shares_from(path: &Path) -> Result<Vec<ShareRecord>> {
+    match std::fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|_| {
+            Error::InvalidInput(
+                "catatan bagikan (shares.json) rusak dan tidak ditimpa, agar channel bagikan lama tetap bisa dicabut; perbaiki atau hapus berkas itu manual bila channelnya sudah dihapus di Telegram".into(),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(Error::Io(e)),
+    }
 }
 
 fn save_shares_to(dir: &Path, path: &Path, shares: &[ShareRecord]) -> Result<()> {
@@ -849,7 +859,7 @@ impl PrivateCore {
     fn shares_path(&self) -> PathBuf {
         self.active_dir().join(SHARES_FILE)
     }
-    fn load_shares(&self) -> Vec<ShareRecord> {
+    fn load_shares(&self) -> Result<Vec<ShareRecord>> {
         load_shares_from(&self.shares_path())
     }
     fn save_shares(&self, shares: &[ShareRecord]) -> Result<()> {
@@ -1450,6 +1460,9 @@ impl PrivateCore {
     /// yang ada/dibangun dari sesi tersimpan. Wajib sudah login;
     /// profil tidak pernah mengubah/menghapus sesi.
     async fn profile_telegram(&mut self) -> Result<&TelegramDrive> {
+        // is_some + expect disengaja: if-let meminjam self.vault
+        // melewati ensure_tg() di bawah dan ditolak borrow checker.
+        #[allow(clippy::unnecessary_unwrap)]
         if self.vault.is_some() {
             return Ok(self.vault.as_ref().expect("vault ada").telegram());
         }
@@ -2006,6 +2019,10 @@ impl PrivateCore {
         let work_dir = self.work_dir();
         let active_dir = self.active_dir();
         let shares_path = self.shares_path();
+        // Catatan bagikan dibaca SEBELUM channel dibuat: bila
+        // rusak, berhenti di sini, bukan sesudah berkas asli
+        // terunggah ke channel yang catatannya gagal disimpan.
+        let mut shares = load_shares_from(&shares_path)?;
         let vault = self.vault_mut()?;
         let entry = Self::entry_or_err(vault, &file_id)?;
         if entry.is_folder {
@@ -2065,7 +2082,6 @@ impl PrivateCore {
                 created_at: now,
                 expires_at,
             };
-            let mut shares = load_shares_from(&shares_path);
             shares.push(record.clone());
             if let Err(e) = save_shares_to(&active_dir, &shares_path, &shares) {
                 let _ = tg
@@ -2095,7 +2111,7 @@ impl PrivateCore {
     /// akses sesudah channel terhapus.
     pub async fn list_shares(&mut self) -> Result<Vec<ShareInfo>> {
         let now = now_unix();
-        let mut shares = self.load_shares();
+        let mut shares = self.load_shares()?;
         let expired: Vec<ShareRecord> = shares
             .iter()
             .filter(|s| s.expires_at <= now)
@@ -2125,7 +2141,7 @@ impl PrivateCore {
                 }
             }
         }
-        shares.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        shares.sort_by_key(|s| std::cmp::Reverse(s.created_at));
         Ok(shares.iter().map(|s| s.info(now)).collect())
     }
 
@@ -2133,7 +2149,7 @@ impl PrivateCore {
     /// dihapus, channel bagikan dihapus, catatan dibuang. Yang
     /// sudah diunduh penerima tidak bisa ditarik kembali.
     pub async fn revoke_share(&mut self, share_id: String) -> Result<()> {
-        let mut shares = self.load_shares();
+        let mut shares = self.load_shares()?;
         let record = shares
             .iter()
             .find(|s| s.id == share_id)
@@ -2664,5 +2680,18 @@ mod tests {
         assert!(!json.contains("packed"));
         assert!(!json.contains("424242"));
         assert!(!json.contains("messageId"));
+    }
+
+    #[test]
+    fn corrupt_shares_file_is_error_not_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SHARES_FILE);
+        // Belum ada berkas = belum ada bagikan.
+        assert_eq!(load_shares_from(&path).unwrap().len(), 0);
+        // Rusak = error dan berkas tidak ditimpa, agar channel
+        // bagikan lama tidak jadi yatim tanpa jalan cabut.
+        std::fs::write(&path, b"{bukan json").unwrap();
+        assert!(load_shares_from(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{bukan json");
     }
 }

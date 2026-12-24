@@ -1,6 +1,6 @@
 # Private — shell Tauri 2 (`src-tauri/`)
 
-Shell tipis aplikasi **Private** (identifier `id.private.drive`, target
+Shell tipis aplikasi **Private** (identifier `id.privdrive.app`, target
 utama Android, desktop tetap jalan). Semua logika ada di crate
 `private-core` di `../crates/private-core`; folder ini hanya jembatan
 `invoke` frontend ↔ core.
@@ -10,12 +10,13 @@ utama Android, desktop tetap jalan). Semua logika ada di crate
 | File | Fungsi |
 |---|---|
 | `Cargo.toml` | Paket `private`, lib `private_lib` (staticlib/cdylib/rlib untuk mobile), Tauri 2 + plugin dialog/fs/opener, `private-core` via path |
-| `tauri.conf.json` | productName `Private`, identifier `id.private.drive`, Android `minSdkVersion` 24, CSP ketat |
+| `tauri.conf.json` | productName `Private`, identifier `id.privdrive.app`, Android `minSdkVersion` 24, CSP ketat |
 | `build.rs` | `tauri_build::build()` |
 | `src/main.rs` | Entry desktop, memanggil `private_lib::run()` |
-| `src/lib.rs` | State (`Mutex<PrivateCore>` di folder data app) + 12 command invoke |
+| `src/lib.rs` | State (`Mutex<PrivateCore>` di folder data app) + 39 command invoke |
 | `capabilities/default.json` | Permission jendela `main`: core/dialog/fs/opener default |
-| `icons/` | Ikon placeholder (gembok teal di latar gelap): 32/128/256/512 PNG + ICO. Ganti dengan `tauri icon icons/icon.png` bila desain final ada |
+| `icons/` | Ikon incognito putih di biru solid: 32/128/256 PNG + ICO |
+| `gen/android/` | Project Android hasil `tauri android init` yang disesuaikan: `MainActivity` (tombol kembali native), plugin Kotlin `ContentCopyPlugin` (salin URI `content://`) dan `SecurePassphrasePlugin` (Keystore + sidik jari/PIN), splash putih, backup data aplikasi dimatikan (`allowBackup=false`) |
 
 ## Command untuk frontend
 
@@ -36,6 +37,14 @@ error selalu `string`.
 | `delete_file` | `fileId: string` | `null` |
 | `set_passphrase` | `passphrase: string` | `null` |
 | `lock_vault` | — | `null` |
+| `preview_file` / `thumbnail_file` / `store_thumbnail` / `backfill_thumbnail` / `clear_previews` | id berkas (+ data thumbnail) | path salinan sementara / `null` |
+| `rename_entry` / `move_entry` / `move_entries` / `download_folder` | id entri + nama/tujuan | `FileEntry` / `null` / path ZIP |
+| `change_passphrase` / `reset_vault` | passphrase (reset wajib konfirmasi `RESET`) | `null` |
+| `share_file` / `list_shares` / `revoke_share` | id berkas + durasi / — / id bagikan | `ShareInfo` / `ShareInfo[]` / `null` |
+| `list_accounts` / `add_account` / `switch_account` / `remove_account` / `rename_account` | id/label akun | `AccountsState` |
+| `get_profile` / `update_profile` / `set_profile_photo` / `clear_local_profile` | field profil lokal | `UserProfile` |
+| `passphrase_remember_status` / `_store` / `_unlock` / `_clear` | passphrase (store) | status / passphrase hasil sidik jari |
+| `write_passphrase_backup` | isi cadangan terenkripsi + tujuan | path akhir |
 
 Contoh: `await invoke("list_files", { folderId: null })`.
 
@@ -93,17 +102,19 @@ Prasyarat di luar sandbox ini:
   `npm run tauri android init` sekali (membuat `gen/android/`),
   baru `npm run tauri android build`.
 
-Status sandbox terakhir: cargo/rustc 1.100.0 ada di `~/.cargo/bin`
-(target hanya `x86_64-unknown-linux-gnu`), tetapi Java, Android
-SDK/NDK, dan library sistem webkit/gtk tidak ada — `cargo check`
-gagal di `gdk-3.0` yang tidak ditemukan (exit 101), jadi shell belum
-terbukti tercompile penuh dan APK belum bisa dibangun dari sini.
+APK produksi sudah dibangun dari project ini dan dipasang di HP
+asli (install menimpa dengan keystore stabil lokal di `signing/`,
+di luar version control). Di sandbox tanpa Android SDK/NDK dan
+library sistem Tauri, `cargo check` shell bisa gagal di library
+sistem yang hilang; core tetap bisa dites penuh terpisah
+(`cargo test --manifest-path crates/private-core/Cargo.toml`).
 
 ## Kontrak frontend
 
 Frontend `../src/App.jsx` sudah disamakan ke command di atas:
 unggah/unduh memakai dialog file Tauri (`@tauri-apps/plugin-dialog`)
-dan mengirim path, bukan byte array. Mode demo lokal tetap ada bila
-backend Tauri tidak terdeteksi. Belum terverifikasi: path hasil dialog
-di Android (filesystem path vs URI `content://`) dan seluruh alur
-login/vault ke akun Telegram asli.
+dan mengirim path, bukan byte array; URI `content://` Android
+disalin lewat `ContentCopyPlugin`. Mode demo lokal tetap ada bila
+backend Tauri tidak terdeteksi dan diberi label jelas. Login,
+membuka brankas, dan unggah sudah terbukti di HP asli; bagikan
+berkas dan timer hapus-otomatisnya belum dites di Telegram/HP asli.

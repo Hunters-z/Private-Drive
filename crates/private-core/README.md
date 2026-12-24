@@ -35,20 +35,24 @@ Rust (`src-tauri`).
 | `manifest` | Entry file/folder, tombstone, encode/decode JSON+gzip+enkripsi |
 | `index` | SQLite: replace dari manifest, list children, search, stats |
 | `telegram` | grammers-client 0.7: login nomor HP + OTP + 2FA, cari/buat channel privat, upload/download/hapus dokumen, scan manifest |
-| `drive` | Orkestrasi vault: buat/buka vault, upload/download/list/hapus, folder, rename, move |
-| `facade` | `PrivateCore` untuk shell Tauri: state data_dir/kredensial/TelegramDrive/Vault/passphrase, alur setup → login OTP/2FA → set_passphrase (channel privat `Private`) → operasi file, tipe Serialize `LoginStep`/`FileEntry`/`AppStatus` |
+| `drive` | Orkestrasi vault: buat/buka vault, upload/download/list/hapus, folder, rename, move, unduh folder ZIP, ganti passphrase |
+| `zip` | Penulis ZIP stored tanpa dependensi untuk unduh folder (belum ZIP64, >±4 GB ditolak) |
+| `facade` | `PrivateCore` untuk shell Tauri: multi-akun terpisah penuh, state data_dir/kredensial/TelegramDrive/Vault/passphrase, alur setup → login OTP/2FA → set_passphrase (channel privat `Private`) → operasi file, bagikan berkas B1 (channel terpisah + invite kedaluwarsa 1 orang, catatan `shares.json` mode 0600), tipe Serialize `LoginStep`/`FileEntry`/`AppStatus`/`ShareInfo` |
 
 Feature `telegram` (default) bisa dimatikan untuk build/test murni
 crypto+manifest+index: `cargo test --no-default-features`.
 
 ## Status verifikasi (jujur)
 
-- Terverifikasi compile + unit test di sandbox (cargo 1.100): 17/17
-  test lulus (crypto/manifest/chunk/index + facade), plus test
-  compile-time kontrak facade↔shell di `tests/facade_contract.rs`.
-- **Belum terverifikasi live**: login Telegram sungguhan (OTP/2FA),
-  pembuatan channel, upload/download/hapus dokumen, dan persistensi sesi
-  belum pernah dijalankan ke akun Telegram asli dari sandbox. API grammers
+- Terverifikasi compile + unit test di sandbox (cargo 1.100): 67/67
+  test lulus (crypto/manifest/chunk/index/zip + facade + klasifikasi
+  error Telegram), clippy bersih, plus test compile-time kontrak
+  facade↔shell di `tests/facade_contract.rs`.
+- **Terbukti di HP asli** lewat aplikasi utuh: login Telegram,
+  membuka brankas, unggah gambar, thumbnail, pemulihan isi.
+  **Belum terverifikasi live**: bagikan berkas B1 (channel terpisah,
+  invite, timer hapus-otomatis, penghapusan channel kedaluwarsa)
+  dan multi-akun asli secara tuntas. API grammers
   yang dipakai mengikuti docs.rs grammers-client 0.7.0 dan source crate-nya.
   grammers dipin `=0.7.0` karena 0.11/0.12 mengubah API secara besar
   (SenderPool/SqliteSession); migrasi adalah langkah terpisah yang disengaja.

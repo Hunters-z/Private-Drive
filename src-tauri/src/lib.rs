@@ -1,4 +1,4 @@
-//! Shell Tauri 2 untuk aplikasi **Private** (`id.private.drive`).
+//! Shell Tauri 2 untuk aplikasi **Private** (`id.privdrive.app`).
 //!
 //! Shell ini sengaja tipis: semua logika (auth, storage, enkripsi) ada di
 //! crate `private-core` (`../crates/private-core`). Di sini hanya ada
