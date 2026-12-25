@@ -199,8 +199,13 @@ tampil sebagai circular reveal: tema baru menyebar sebagai lingkaran
 dari tombol yang diketuk (toggle header maupun pilihan di
 Pengaturan), memakai View Transitions API. Bila WebView tidak
 mendukungnya atau reduced-motion aktif, tema berganti langsung
-tanpa animasi. Lingkaran temanya menyebar 300ms ease-out dari
-tengah tombol yang diketuk.
+tanpa animasi. Lingkaran temanya menyebar 550ms ease-out dari
+tengah tombol yang diketuk. Selama lingkaran menyebar, transisi
+warna elemen lain dibekukan dan animasi elemen dijeda (cincin
+loading tetap berputar) agar daftar berkas tidak repaint di
+tengah animasi dan geraknya mulus di WebView Android. Ketukan
+cepat saat lingkaran masih menyebar diantrekan sesudahnya, tidak
+memotong animasi yang sedang berjalan.
 
 Unggah memakai dialog pilih berkas. Path dikirim ke Rust, isi
 berkas tidak melewati frontend. Di Android, dialog mengembalikan

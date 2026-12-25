@@ -1227,14 +1227,27 @@ export default function App() {
   const [resolvedTheme, setResolvedTheme] = useState(() =>
     document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
   );
+  // Cermin resolvedTheme untuk dibaca dari callback reveal yang
+  // berjalan sesudah render berikutnya (ketuk cepat berurutan),
+  // plus penanda reveal yang sedang berjalan dan ketukan antre.
+  const resolvedThemeRef = useRef(resolvedTheme);
+  const themeRevealRef = useRef(null);
 
   useEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const apply = () => {
       const resolved = theme === 'system' ? (media.matches ? 'dark' : 'light') : theme;
-      document.documentElement.dataset.theme = resolved;
-      document.documentElement.style.colorScheme = resolved;
-      setResolvedTheme(resolved);
+      // Hanya sentuh DOM/state bila benar-benar berubah: sesudah
+      // circular reveal, efek ini berjalan di tengah animasi dan
+      // render ulang kedua di sana mencuri frame reveal-nya.
+      if (document.documentElement.dataset.theme !== resolved) {
+        document.documentElement.dataset.theme = resolved;
+      }
+      if (document.documentElement.style.colorScheme !== resolved) {
+        document.documentElement.style.colorScheme = resolved;
+      }
+      resolvedThemeRef.current = resolved;
+      setResolvedTheme((prev) => (prev === resolved ? prev : resolved));
     };
     apply();
     try {
@@ -1255,34 +1268,73 @@ export default function App() {
   // tema/penyimpanan tidak berubah: efek di atas tetap yang
   // menerapkan dan menyimpan pilihan; di sini data-theme dipasang
   // sinkron di dalam transisi agar potret tema barunya benar.
+  //
+  // Dihaluskan untuk WebView Android (60fps): durasi 550ms dengan
+  // ease-out halus yang tidak terlalu menumpuk di awal (easing lama
+  // 300ms mencapai 76% radius dalam 75ms lalu membeku, terasa
+  // patah), transisi warna semua elemen dibekukan selama reveal
+  // lewat kelas theme-revealing agar potret tema baru langsung
+  // berwarna final dan tidak ada repaint daftar berkas/ikon di
+  // tengah animasi, pilihan + tema tampil dipasang dalam satu
+  // commit sinkron (tidak ada render kedua dari efek), dan ketuk
+  // cepat diantrekan sesudah reveal selesai, bukan memotongnya.
   function changeTheme(next, event) {
+    const rect = event?.currentTarget?.getBoundingClientRect?.();
+    const x = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
+    const y = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
+    startThemeReveal(next, x, y);
+  }
+
+  function startThemeReveal(next, x, y) {
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const nextResolved =
       next === 'system' ? (media.matches ? 'dark' : 'light') : next;
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (
-      nextResolved === resolvedTheme ||
+      nextResolved === resolvedThemeRef.current ||
       reduced ||
       typeof document.startViewTransition !== 'function'
     ) {
       setTheme(next);
       return;
     }
-    const rect = event?.currentTarget?.getBoundingClientRect?.();
-    const x = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
-    const y = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
-    const radius = Math.hypot(
-      Math.max(x, window.innerWidth - x),
-      Math.max(y, window.innerHeight - y),
-    );
-    const transition = document.startViewTransition(() => {
-      document.documentElement.dataset.theme = nextResolved;
-      document.documentElement.style.colorScheme = nextResolved;
-      flushSync(() => setTheme(next));
-    });
+    if (themeRevealRef.current) {
+      // Reveal masih berjalan: simpan ketukan terakhir, jalankan
+      // sesudah reveal ini selesai agar tidak ada lompatan potret.
+      themeRevealRef.current.pending = { next, x, y };
+      return;
+    }
+    const root = document.documentElement;
+    const radius =
+      Math.ceil(
+        Math.hypot(
+          Math.max(x, window.innerWidth - x),
+          Math.max(y, window.innerHeight - y),
+        ),
+      ) + 2;
+    const state = { pending: null };
+    themeRevealRef.current = state;
+    let transition;
+    try {
+      transition = document.startViewTransition(() => {
+        root.classList.add('theme-revealing');
+        root.dataset.theme = nextResolved;
+        root.style.colorScheme = nextResolved;
+        resolvedThemeRef.current = nextResolved;
+        flushSync(() => {
+          setTheme(next);
+          setResolvedTheme(nextResolved);
+        });
+      });
+    } catch {
+      root.classList.remove('theme-revealing');
+      themeRevealRef.current = null;
+      setTheme(next);
+      return;
+    }
     transition.ready
       .then(() => {
-        document.documentElement.animate(
+        root.animate(
           {
             clipPath: [
               `circle(0px at ${x}px ${y}px)`,
@@ -1290,15 +1342,23 @@ export default function App() {
             ],
           },
           {
-            duration: 300,
-            easing: 'cubic-bezier(.22,1,.36,1)',
+            duration: 550,
+            easing: 'cubic-bezier(.35,.3,.3,1)',
             pseudoElement: '::view-transition-new(root)',
+            fill: 'both',
           },
         );
       })
       .catch(() => {
-        // Transisi dilewati (mis. ketuk cepat): tema sudah terpasang.
+        // Transisi dilewati: tema sudah terpasang di callback.
       });
+    const done = () => {
+      root.classList.remove('theme-revealing');
+      if (themeRevealRef.current === state) themeRevealRef.current = null;
+      const pending = state.pending;
+      if (pending) startThemeReveal(pending.next, pending.x, pending.y);
+    };
+    transition.finished.then(done, done);
   }
 
   // Motion premium "elemen dari tombol": modal, menu titik tiga,

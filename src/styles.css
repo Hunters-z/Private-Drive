@@ -1415,13 +1415,28 @@ html,body{background:var(--page);color:var(--text)}
 
 /* Circular reveal ganti tema: matikan fade bawaan View Transitions,
    tema baru (lapisan atas) dibuka sebagai lingkaran menyebar dari
-   tombol yang diketuk lewat clip-path yang dianimasikan di App.jsx.
-   Tanpa API itu tema berganti langsung; reduced-motion juga langsung
-   (dijaga di JS). Loading cincin dan menu titik tiga tidak disentuh. */
+   tombol yang diketuk lewat clip-path yang dianimasikan di App.jsx
+   (550ms ease-out halus). Tanpa API itu tema berganti langsung;
+   reduced-motion juga langsung (dijaga di JS). Loading cincin dan
+   menu titik tiga tidak disentuh.
+   Selama reveal (kelas theme-revealing dipasang JS di dalam
+   callback transisi, dilepas sesudahnya) transisi warna/ukuran
+   semua elemen dibekukan dan animasi elemen dijeda, kecuali
+   cincin loading: potret tema baru langsung berwarna final,
+   daftar berkas dan ikon berwarna tidak repaint di tengah
+   animasi, dan tidak ada lompatan saat potret dilepas. Ini yang
+   menjaga reveal tetap 60fps di WebView Android; tidak ada
+   backdrop-filter di aplikasi ini. */
+::view-transition-group(root),::view-transition-image-pair(root){
+  animation:none}
 ::view-transition-old(root),::view-transition-new(root){
   animation:none;mix-blend-mode:normal}
 ::view-transition-old(root){z-index:1}
-::view-transition-new(root){z-index:2}
+::view-transition-new(root){z-index:2;will-change:clip-path}
+html.theme-revealing *,html.theme-revealing *::before,
+html.theme-revealing *::after{transition:none !important}
+html.theme-revealing *:not(.boot-ring):not(.curtain-ring){
+  animation-play-state:paused !important}
 .avatar-user{overflow:hidden}
 .avatar-user img{width:100%;height:100%;object-fit:cover;display:block;border-radius:50%}
 .avatar-user:focus,.avatar-user:focus-visible{outline:none;box-shadow:none}
